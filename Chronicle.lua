@@ -21,6 +21,15 @@ local SKILL_LINES = {
   [393] = "Skinning",
   [197] = "Tailoring"
 }
+-- Set of real profession names, used to filter out non-professions (Riding,
+-- class skill lines like "Warrior - General", ...) that older data or the
+-- Classic skill-window scan may have captured.
+local IS_PROFESSION = {}
+for _, name in pairs(SKILL_LINES) do IS_PROFESSION[name] = true end
+-- Secondary professions, listed apart from the primary ones in the UI.
+local SECONDARY_PROF = {
+  Cooking = true, ["First Aid"] = true, Fishing = true, Archaeology = true,
+}
 local MAX_QUESTS_NUMBER = 70000
 local MAX_GRAPH_HEIGHT = 500
 local GRAPH_WIDTH = 610
@@ -76,7 +85,7 @@ MAX_PROF_SKILL = CAPS.maxProfSkill
 -- recursive functions can all reference each other regardless of definition
 -- order. `function foo()` then assigns to the local, not to a global.
 local frame
-local buttonQ, buttonTP, buttonLevels, buttonFishing, buttonFirstAid, buttonGold, buttonCooking, buttonHKs
+local buttonQ, buttonTP, buttonLevels, buttonGold, buttonHKs
 local frameTitle, chartTitle, curDate
 local current_draw  -- re-invokes the chart currently on screen (for zoom/redraw)
 local setupButton, request_time_played, saveLevelInfo
@@ -188,10 +197,7 @@ frame.background = texture;
 buttonQ = CreateFrame("Button", nil, frame)
 buttonTP = CreateFrame("Button", nil, frame)
 buttonLevels = CreateFrame("Button", nil, frame)
-buttonFishing = CreateFrame("Button", nil, frame)
-buttonFirstAid = CreateFrame("Button", nil, frame)
 buttonGold = CreateFrame("Button", nil, frame)
-buttonCooking = CreateFrame("Button", nil, frame)
 buttonHKs = CreateFrame("Button", nil, frame)
 -- end buttons
 
@@ -441,16 +447,6 @@ local function format_value(v, valType)
   end
 end
 
--- Widen a chart's end timestamp so it always spans at least MIN_CHART_DAYS
--- columns from start_ts. Keeps a fresh install from drawing a single wide bar.
-local function min_stop(start_ts, stop_ts)
-  local floor_ts = start_ts + (MIN_CHART_DAYS - 1) * 86400
-  if stop_ts < floor_ts then
-    return floor_ts
-  end
-  return stop_ts
-end
-
 function setupButton(btn)
   btn:SetWidth(100)
   btn:SetHeight(24)
@@ -537,7 +533,10 @@ function handle_profs_classic()
     end
   end
   for i = 1, #secondary do
-    save_prof(canonical_prof(secondary[i][1]), secondary[i][2])
+    local name = canonical_prof(secondary[i][1])
+    if SECONDARY_PROF[name] then  -- skip Riding, class skills, etc.
+      save_prof(name, secondary[i][2])
+    end
   end
 end
 
@@ -747,34 +746,34 @@ function frame:ADDON_LOADED(addon)
   setupButton(closeButton)
   closeButton:SetWidth(25)
 
-  if CHRONICLE_DB[REALM][PLAYER]['profs'] then
-    if CHRONICLE_DB[REALM][PLAYER]['profs']['Cooking'] then
-      btn_vpos = btn_vpos - btn_vpos_offset
-      buttonCooking:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-      buttonCooking:SetText("Cooking")
-      buttonCooking:SetScript("OnClick", function()
-        draw_prof("Cooking")
-      end)
-      setupButton(buttonCooking)
+  -- A button per real profession recorded for this character: primary ones
+  -- first, then a gap, then the secondary ones. Non-professions (Riding, class
+  -- skills, ...) are filtered out via IS_PROFESSION.
+  local profs = CHRONICLE_DB[REALM][PLAYER]['profs']
+  if profs then
+    local primary, secondary = {}, {}
+    for prof_name in pairs(profs) do
+      if IS_PROFESSION[prof_name] then
+        table.insert(SECONDARY_PROF[prof_name] and secondary or primary, prof_name)
+      end
     end
-    if CHRONICLE_DB[REALM][PLAYER]['profs']['Fishing'] then
-      btn_vpos = btn_vpos - btn_vpos_offset
-      buttonFishing:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-      buttonFishing:SetText("Fishing")
-      buttonFishing:SetScript("OnClick", function()
-        draw_prof("Fishing")
-      end)
-      setupButton(buttonFishing)
+    table.sort(primary)
+    table.sort(secondary)
+    local function add_prof_buttons(list)
+      for _, prof_name in ipairs(list) do
+        btn_vpos = btn_vpos - btn_vpos_offset
+        local b = CreateFrame("Button", nil, frame)
+        b:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
+        b:SetText(prof_name)
+        b:SetScript("OnClick", function() draw_prof(prof_name) end)
+        setupButton(b)
+      end
     end
-    if CHRONICLE_DB[REALM][PLAYER]['profs']['First Aid'] then
-      btn_vpos = btn_vpos - btn_vpos_offset
-      buttonFirstAid:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-      buttonFirstAid:SetText("First Aid")
-      buttonFirstAid:SetScript("OnClick", function()
-        draw_prof("First Aid")
-      end)
-      setupButton(buttonFirstAid)
+    add_prof_buttons(primary)
+    if #primary > 0 and #secondary > 0 then
+      btn_vpos = btn_vpos - btn_vpos_offset  -- gap between primary and secondary
     end
+    add_prof_buttons(secondary)
   end
   -- end buttons
 end
@@ -841,7 +840,6 @@ end
 --   title             -- window title
 --   valType           -- grid-label mode passed to draw_grid_lines
 --   label(maxVal)     -- returns the chart-title string
---   stopTs(start_ts)  -- returns the last timestamp to plot
 --   requireTimePlayed -- if true, show "not ready" until /played has arrived
 local function draw_chart(field, opts)
   frameTitle.text:SetText(opts.title)
@@ -854,16 +852,19 @@ local function draw_chart(field, opts)
     return
   end
   local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  local stop_ts = min_stop(start_ts, opts.stopTs(start_ts))
-  local days = math.floor((stop_ts - start_ts) / 86400) + 1
-  local col_width = chart_col_width(days)
-  local content_width = math.max(days * col_width, GRAPH_WIDTH)
+  -- Data spans start..today only (never the future). The axis is padded to at
+  -- least MIN_CHART_DAYS wide so a short history isn't one giant bar, but the
+  -- padding columns stay empty -- no bars are drawn past today.
+  local data_days = math.floor((time() - start_ts) / 86400) + 1
+  local axis_days = math.max(data_days, MIN_CHART_DAYS)
+  local col_width = chart_col_width(axis_days)
+  local content_width = math.max(axis_days * col_width, GRAPH_WIDTH)
   content:SetWidth(content_width)
   content.colWidth = col_width
-  draw_grid_lines(MAX_VAL, opts.valType, start_ts, days, col_width, content_width)
+  draw_grid_lines(MAX_VAL, opts.valType, start_ts, axis_days, col_width, content_width)
   local perc_use = nil
   local t = start_ts
-  for di = 0, days - 1 do
+  for di = 0, data_days - 1 do
     local line = chart_texture()
     line:SetDrawLayer("ARTWORK")
     local y, m, d = ymd(t)
@@ -895,7 +896,6 @@ function draw_time_played()
     valType = "time",
     requireTimePlayed = true,
     label = function(v) return math.floor(v / 3600 + 0.5).." hours played" end,
-    stopTs = function() return time() end,
   })
 end
 
@@ -905,7 +905,6 @@ function draw_levels()
     title = "Chronicle - Levels",
     valType = "level",
     label = function(v) return "Level "..v end,
-    stopTs = function() return time() end,
   })
 end
 
@@ -915,7 +914,6 @@ function draw_quests_done()
     title = "Chronicle - Quests",
     valType = "quests",
     label = function(v) return v.." quests done" end,
-    stopTs = function() return time() + 86400 end,
   })
 end
 
@@ -925,7 +923,6 @@ function draw_gold()
     title = "Chronicle - Gold",
     valType = "gold",
     label = function(v) return "Maximum gold amount - "..math.floor(v / 10000 + 0.5) end,
-    stopTs = function() return time() end,
   })
 end
 
@@ -935,7 +932,6 @@ function draw_achievs()
     title = "Chronicle - Achievements",
     valType = "achievs",
     label = function(v) return v.." achievents" end,
-    stopTs = function() return time() end,
   })
 end
 
@@ -945,7 +941,6 @@ function draw_hks()
     title = "Chronicle - Honorable kills",
     valType = "hk_total",
     label = function(v) return "Total honorable kills - "..v end,
-    stopTs = function() return time() end,
   })
 end
 
@@ -958,33 +953,20 @@ function draw_prof(prof_name_en)
     scroller.text:SetText("Data is not ready yet. Please wait couple of seconds and try again")
     return
   end
+  -- Same range as every other chart: start of history .. today, never the
+  -- future. The skill starts at 0 and rises once the profession appears in the
+  -- data, carrying its latest value forward across gaps.
   local cur_skill = 0
   local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  local stop_ts = time()
-  local keep_going = true
-  -- skip forward to the first day that has any profession data
-  while (start_ts <= stop_ts) and keep_going do
-    local l_year, l_month, l_day = ymd(start_ts)
-    local dday = prof_day_data(prof_name_en, l_year, l_month, l_day)
-    if dday then
-      for a, b in pairs(dday) do
-        keep_going = false
-        break
-      end
-    end
-    if keep_going then
-      start_ts = start_ts + 86400
-    end
-  end
-  stop_ts = min_stop(start_ts, stop_ts)
-  local days = math.floor((stop_ts - start_ts) / 86400) + 1
-  local col_width = chart_col_width(days)
-  local content_width = math.max(days * col_width, GRAPH_WIDTH)
+  local data_days = math.floor((time() - start_ts) / 86400) + 1
+  local axis_days = math.max(data_days, MIN_CHART_DAYS)
+  local col_width = chart_col_width(axis_days)
+  local content_width = math.max(axis_days * col_width, GRAPH_WIDTH)
   content:SetWidth(content_width)
   content.colWidth = col_width
-  draw_grid_lines(MAX_PROF_SKILL, "prof", start_ts, days, col_width, content_width)
+  draw_grid_lines(MAX_PROF_SKILL, "prof", start_ts, axis_days, col_width, content_width)
   local t = start_ts
-  for di = 0, days - 1 do
+  for di = 0, data_days - 1 do
     local line = chart_texture()
     line:SetDrawLayer("ARTWORK")
     local l_year, l_month, l_day = ymd(t)
