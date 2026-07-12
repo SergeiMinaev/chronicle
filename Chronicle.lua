@@ -1,5 +1,10 @@
+-- CHRONICLE_DB is the only intentional global: it is the SavedVariable declared
+-- in the .toc, so WoW must be able to find it by name in the global environment.
+-- Everything else in this file is file-local to avoid polluting the shared
+-- addon namespace (and colliding with other addons).
 CHRONICLE_DB = {}
-SKILL_LINES = {
+
+local SKILL_LINES = {
   [794] = "Archaeology",
   [171] = "Alchemy",
   [164] = "Blacksmith",
@@ -16,26 +21,25 @@ SKILL_LINES = {
   [393] = "Skinning",
   [197] = "Tailoring"
 }
-MAX_QUESTS_NUMBER = 70000
--- All HKs count at start of the session
--- It will re-init at 00:00 
-LOGGED_HKS_ALL = nil
--- 'today_hks' at start of the session
--- It will re-init at 00:00
-LOGGED_HKS_TODAY = nil
-LOGGED_TS = nil
-LOGGED_PLAYED_TODAY = nil
--- DAY at start of the session
--- It will re-init at 00:00 
-LOGGED_DAY = nil 
-YEAR = nil
-MONTH = nil
-DAY = nil
-REALM = nil
-PLAYER = nil
+local MAX_QUESTS_NUMBER = 70000
+local MAX_GRAPH_HEIGHT = 500
+local GRAPH_WIDTH = 610
+-- Minimum number of day columns a chart always spans, so a brand-new install
+-- shows a sensible timeline instead of one bar stretched across the whole width.
+local MIN_CHART_DAYS = 14
+-- Below this per-day column width the chart stops shrinking and starts to scroll.
+local MIN_COL_WIDTH = 1
 
-MAX_GRAPH_HEIGHT = 500
-GRAPH_WIDTH = 610
+-- Mutable session state, re-initialised at 00:00 / on login.
+local LOGGED_HKS_ALL       -- all HKs counted at the start of the session
+local LOGGED_HKS_TODAY     -- 'today_hks' at the start of the session
+local LOGGED_TS
+local LOGGED_PLAYED_TODAY
+local LOGGED_DAY           -- DAY at the start of the session
+local YEAR, MONTH, DAY
+local REALM, PLAYER
+local LATEST_TIME_PLAYED
+local MAX_PROF_SKILL
 
 local version, build, rdate, tocversion = GetBuildInfo()
 
@@ -60,9 +64,108 @@ local CAPS = {
   -- C_QuestLog namespace on modern/Classic clients, global on very old ones.
   isQuestCompleted = (C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted)
     or IsQuestFlaggedCompleted,
+  -- Bulk API: returns a list of every completed quest id in one call. When
+  -- present we count via #list instead of probing every id individually.
+  getAllCompletedQuests = C_QuestLog and C_QuestLog.GetAllCompletedQuestIDs,
 }
 
 MAX_PROF_SKILL = CAPS.maxProfSkill
+
+-- Forward declarations: everything below is file-local. These are declared up
+-- front so closures (slash handler, timers, event handlers) and mutually
+-- recursive functions can all reference each other regardless of definition
+-- order. `function foo()` then assigns to the local, not to a global.
+local frame
+local buttonQ, buttonTP, buttonFishing, buttonFirstAid, buttonGold, buttonCooking, buttonHKs
+local frameTitle, chartTitle, curDate
+local current_draw  -- re-invokes the chart currently on screen (for zoom/redraw)
+local setupButton, request_time_played, saveLevelInfo
+local handle_prof_info, handle_profs_classic, handle_quests, count_quests_completed
+local handle_money, handle_achievements, init_db, handle_date_change
+local init_today_played, init_today_hks, handle_today_played, handle_today_hks
+local count_hk_total
+local draw_time_played, draw_quests_done, draw_gold, draw_achievs, draw_hks, draw_prof
+local get_max_val, draw_grid_lines, get_date, get_time
+
+-- --- small helpers -------------------------------------------------------
+-- Split a timestamp into the year/month/day string keys used by the DB.
+local function ymd(ts)
+  return date('%Y', ts), date('%m', ts), date('%d', ts)
+end
+
+-- Walk/create a chain of nested tables and return the innermost one.
+local function ensure_path(root, ...)
+  local t = root
+  for i = 1, select('#', ...) do
+    local k = select(i, ...)
+    if not t[k] then t[k] = {} end
+    t = t[k]
+  end
+  return t
+end
+
+-- The current character's daily data table for the active YEAR/MONTH/DAY.
+-- init_db() guarantees the chain exists before any of these are called.
+local function today_data()
+  return CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]
+end
+
+-- Read a field for a specific day without creating anything; nil if missing.
+local function day_value(y, m, d, field)
+  local data = CHRONICLE_DB[REALM][PLAYER]['data']
+  local yt = data[y]; if not yt then return nil end
+  local mt = yt[m]; if not mt then return nil end
+  local dt = mt[d]; if not dt then return nil end
+  return dt[field]
+end
+
+-- The per-day table under a profession, or nil if that day has no record.
+local function prof_day_data(prof_name, y, m, d)
+  local profs = CHRONICLE_DB[REALM][PLAYER]['profs']
+  local p = profs and profs[prof_name]; if not p then return nil end
+  local yt = p[y]; if not yt then return nil end
+  local mt = yt[m]; if not mt then return nil end
+  return mt[d]
+end
+
+-- Record a profession's skill level, stamping the day a new max was reached.
+local function save_prof(prof_name, skillLvl)
+  if not prof_name then return end
+  local ts = time()
+  local Y, m, d = ymd(ts)
+  local prof = ensure_path(CHRONICLE_DB, REALM, PLAYER, 'profs', prof_name)
+  if not prof['name'] then prof['name'] = prof_name end
+  local day = ensure_path(prof, Y, m, d)
+  local cur_skill = prof['cur_skill'] or 0
+  if skillLvl > cur_skill then
+    local rec = ensure_path(day, skillLvl)
+    if not rec['ts'] then rec['ts'] = ts end
+  end
+  prof['cur_skill'] = skillLvl
+end
+
+-- The Classic skill window only exposes *localized* skill names, while the
+-- modern GetProfessionInfo path stores canonical English names (via SKILL_LINES).
+-- To keep both paths -- and the English-keyed profession buttons -- consistent
+-- on any client locale, map the localized secondary-profession names back to
+-- English using the localized name of each skill's base spell.
+local PROF_SPELL = {
+  Cooking       = 2550,
+  ["First Aid"] = 3273,
+  Fishing       = 7620,
+}
+local PROF_ALIASES = {}
+if GetSpellInfo then
+  for english, spellId in pairs(PROF_SPELL) do
+    local localized = GetSpellInfo(spellId)
+    if localized then PROF_ALIASES[localized] = english end
+  end
+end
+
+local function canonical_prof(name)
+  return PROF_ALIASES[name] or name
+end
+-- -------------------------------------------------------------------------
 
 SLASH_CHRONICLE1 = "/chronicle"
 SlashCmdList["CHRONICLE"] = function(msg)
@@ -70,7 +173,6 @@ SlashCmdList["CHRONICLE"] = function(msg)
   draw_time_played()
 end
 
-local my_frame = nil
 local scale = 1
 local frameWidth = 720
 local frameHeight = 550
@@ -83,32 +185,16 @@ texture:SetColorTexture(0.1, 0.1, 0.1, 1)
 frame.background = texture;
 
 -- start buttons
-local buttonQ = CreateFrame("Button", nil, frame)
-local buttonTP = CreateFrame("Button", nil, frame)
-local buttonBS = CreateFrame("Button", nil, frame)
-local buttonFishing = CreateFrame("Button", nil, frame)
-local buttonFirstAid = CreateFrame("Button", nil, frame)
-local buttonMining = CreateFrame("Button", nil, frame)
-local buttonGold = CreateFrame("Button", nil, frame)
--- local buttonAchievs = CreateFrame("Button", nil, frame)
-local buttonCooking = CreateFrame("Button", nil, frame)
-local buttonArchaeology = CreateFrame("Button", nil, frame)
-local buttonAlchemy = CreateFrame("Button", nil, frame)
-local buttonEnchanting = CreateFrame("Button", nil, frame)
-local buttonEngineer = CreateFrame("Button", nil, frame)
-local buttonHerbalism = CreateFrame("Button", nil, frame)
-local buttonInscription = CreateFrame("Button", nil, frame)
-local buttonJewelcrafting = CreateFrame("Button", nil, frame)
-local buttonLeatherworking = CreateFrame("Button", nil, frame)
-local buttonSkinning = CreateFrame("Button", nil, frame)
-local buttonTailoring = CreateFrame("Button", nil, frame)
-local buttonHKs = CreateFrame("Button", nil, frame)
---local buttonClear = CreateFrame("Button", nil, frame)
+buttonQ = CreateFrame("Button", nil, frame)
+buttonTP = CreateFrame("Button", nil, frame)
+buttonFishing = CreateFrame("Button", nil, frame)
+buttonFirstAid = CreateFrame("Button", nil, frame)
+buttonGold = CreateFrame("Button", nil, frame)
+buttonCooking = CreateFrame("Button", nil, frame)
+buttonHKs = CreateFrame("Button", nil, frame)
 -- end buttons
 
 frame:ClearAllPoints()
--- attempt to call method 'SetBackdrop' (a nil value)
--- frame:SetBackdrop(nil)
 frame:SetPoint("CENTER",UIParent)
 frame:SetScale(scale)
 frame:RegisterEvent("ADDON_LOADED")
@@ -118,7 +204,7 @@ frame:RegisterEvent("PLAYER_LEAVING_WORLD")
 frame:SetScript('OnEvent', function(self, event, ...) self[event](self, ...) end)
 frame:Hide()
 
-local frameTitle = CreateFrame("Frame", "ChronicleFrameTitle", frame)
+frameTitle = CreateFrame("Frame", "ChronicleFrameTitle", frame)
 local titleTexture = frameTitle:CreateTexture()
 frameTitle:SetSize(frameWidth, 24)
 titleTexture:SetAllPoints()
@@ -134,8 +220,8 @@ frameTitle.text:SetFont("Fonts\\ARIALN.ttf", 14, "OUTLINE")
 frameTitle.text:SetPoint("CENTER",0,0)
 frameTitle.text:SetText("Chronicle")
 
-local chartTitle = CreateFrame("Frame", "ChronicleChartTitle", frame)
-local titleTexture = chartTitle:CreateTexture()
+chartTitle = CreateFrame("Frame", "ChronicleChartTitle", frame)
+titleTexture = chartTitle:CreateTexture()
 chartTitle:SetSize(GRAPH_WIDTH, 24)
 titleTexture:SetAllPoints()
 titleTexture:SetColorTexture(0.1, 0.1, 0.1, 1)
@@ -149,8 +235,8 @@ chartTitle.text = chartTitle:CreateFontString(nil, "ARTWORK")
 chartTitle.text:SetFont("Fonts\\ARIALN.ttf", 14, "OUTLINE")
 chartTitle.text:SetPoint("CENTER",0,0)
 
-local curDate = CreateFrame("Frame", "CurDate", frame)
-local titleTexture = curDate:CreateTexture()
+curDate = CreateFrame("Frame", "CurDate", frame)
+titleTexture = curDate:CreateTexture()
 curDate:SetSize(70, 30)
 titleTexture:SetAllPoints()
 titleTexture:SetColorTexture(0.1, 0.1, 0.1, 1)
@@ -163,49 +249,228 @@ curDate.text = curDate:CreateFontString(nil, "ARTWORK")
 curDate.text:SetFont("Fonts\\ARIALN.ttf", 14, "OUTLINE")
 curDate.text:SetPoint("CENTER",0,0)
 
-function create_frame()
-  local frameTextInfo = CreateFrame("Frame", "FrameTextInfo", frame)
-  frameTextInfo:SetSize(GRAPH_WIDTH, frameHeight-10)
-  -- attempt to call method 'SetBackdrop' (a nil value)
-  -- frameTextInfo:SetBackdrop({
-  --   bgFile="Interface\\ChatFrame\\ChatFrameBackground",
-  --   edgeFile="Interface\\ChatFrame\\ChatFrameBackground",
-  --   tile=true,
-  --   tileSize=5,
-  --   edgeSize=1,
-  -- })
-  --frameTextInfo:SetBackdropColor(0.1,0.1,0.1,1)
-  --frameTextInfo:SetBackdropBorderColor(0.2,0.2,0.2,1)
-  frameTextInfo:SetPoint("TOPLEFT", frame, "TOPLEFT", 110, -5)
-  frameTextInfo:Show()
-  frameTextInfo.text = frameTextInfo:CreateFontString(nil, "ARTWORK")
-  frameTextInfo.text:SetFont("Fonts\\ARIALN.ttf", 13)
-  frameTextInfo.text:SetPoint("CENTER",0,0)
-  frame.used = true
-  return frameTextInfo
+-- The chart lives in a horizontal ScrollFrame ("scroller"); the reusable
+-- "content" frame is its scroll child. Days draw at an auto-fit column width
+-- clamped to MIN_COL_WIDTH, so once there are more days than fit, content grows
+-- wider than the viewport and the mouse wheel scrolls it. Object pools reuse
+-- textures/fontstrings across redraws (frames/textures can't be destroyed in
+-- WoW), so switching charts doesn't leak.
+local scroller, content, slider
+local zoom = 0      -- px/day for zoom: 0 = fit-all (default), nil = auto scroll view
+local cur_col_width -- last drawn px/day, so the +/- buttons can step from it
+local texPool, texUsed = {}, 0
+local fsPool, fsUsed = {}, 0
+-- Height reserved at the bottom of the chart area for the control bar.
+local CONTROL_H = 20
+local MAX_ZOOM = 24  -- max px per day (zoom-in cap)
+
+-- Acquire a pooled texture; reset geometry so an un-sized one stays invisible.
+local function chart_texture()
+  texUsed = texUsed + 1
+  local t = texPool[texUsed]
+  if not t then
+    t = content:CreateTexture()
+    texPool[texUsed] = t
+  end
+  t:ClearAllPoints()
+  t:SetSize(0, 0)
+  t:Show()
+  return t
+end
+
+-- Acquire a pooled fontstring.
+local function chart_fontstring()
+  fsUsed = fsUsed + 1
+  local fs = fsPool[fsUsed]
+  if not fs then
+    fs = content:CreateFontString(nil, "ARTWORK")
+    fsPool[fsUsed] = fs
+  end
+  fs:ClearAllPoints()
+  fs:Show()
+  return fs
+end
+
+-- Per-day column width in pixels. `zoom` (px/day) wins when set: it can go down
+-- to "everything fits" (GRAPH_WIDTH/days) and up to MAX_ZOOM. When zoom is nil we
+-- use the default auto-fit: fill the viewport, clamped to [MIN_COL_WIDTH .. one
+-- that fills a MIN_CHART_DAYS window], so long histories start out scrollable.
+local function chart_col_width(days)
+  local fit = GRAPH_WIDTH / days
+  local w
+  if zoom then
+    w = zoom
+    if w < fit then w = fit end
+    if w > MAX_ZOOM then w = MAX_ZOOM end
+  else
+    w = fit
+    local maxw = GRAPH_WIDTH / MIN_CHART_DAYS
+    if w > maxw then w = maxw end
+    if w < MIN_COL_WIDTH then w = MIN_COL_WIDTH end
+  end
+  cur_col_width = w
+  return w
+end
+
+-- Create the scroll frame + content child once, then rewind pools for a draw.
+local function prepare_content()
+  if not scroller then
+    local view_h = frameHeight - 10 - CONTROL_H
+    scroller = CreateFrame("ScrollFrame", nil, frame)
+    scroller:SetSize(GRAPH_WIDTH, view_h)
+    scroller:SetPoint("TOPLEFT", frame, "TOPLEFT", 110, -5)
+
+    content = CreateFrame("Frame", nil, scroller)
+    content:SetSize(GRAPH_WIDTH, view_h)
+    scroller:SetScrollChild(content)
+
+    -- status / count text, pinned to the viewport (does not scroll away)
+    scroller.text = scroller:CreateFontString(nil, "ARTWORK")
+    scroller.text:SetFont("Fonts\\ARIALN.ttf", 13)
+    scroller.text:SetPoint("CENTER", 0, 0)
+
+    -- Bottom control bar: zoom cluster on the left, scrollbar filling the rest.
+    local function redraw() if current_draw then current_draw() end end
+    local function ctl_button(text, x, w, onclick)
+      local b = CreateFrame("Button", nil, frame)
+      b:SetPoint("TOPLEFT", scroller, "BOTTOMLEFT", x, -2)
+      b:SetText(text)
+      b:SetScript("OnClick", onclick)
+      setupButton(b)
+      b:SetSize(w, CONTROL_H - 4)
+      return b
+    end
+    ctl_button("Fit", 0, 34, function()   -- zoom out until everything fits
+      zoom = 0
+      redraw()
+    end)
+    ctl_button("-", 37, 22, function()     -- zoom out one step
+      zoom = cur_col_width / 1.5
+      redraw()
+    end)
+    ctl_button("+", 60, 22, function()     -- zoom in one step
+      zoom = math.min(MAX_ZOOM, cur_col_width * 1.5)
+      redraw()
+    end)
+
+    -- horizontal scrollbar; fills the bar to the right of the zoom cluster.
+    slider = CreateFrame("Slider", nil, frame)
+    slider:SetOrientation("HORIZONTAL")
+    slider:SetPoint("TOPLEFT", scroller, "BOTTOMLEFT", 88, -2)
+    slider:SetPoint("TOPRIGHT", scroller, "BOTTOMRIGHT", 0, -2)
+    slider:SetHeight(CONTROL_H - 6)
+    local track = slider:CreateTexture(nil, "BACKGROUND")
+    track:SetAllPoints()
+    track:SetColorTexture(0.15, 0.15, 0.15, 0.9)
+    local thumb = slider:CreateTexture()
+    thumb:SetColorTexture(0.6, 0.6, 0.6, 0.9)
+    thumb:SetSize(48, CONTROL_H - 6)
+    slider:SetThumbTexture(thumb)
+    slider:SetValueStep(1)
+    slider:SetScript("OnValueChanged", function(_, value)
+      scroller:SetHorizontalScroll(value)
+    end)
+    slider:Hide()
+
+    -- mouse wheel drives the slider, which drives the scroll (kept in sync).
+    scroller:EnableMouseWheel(true)
+    scroller:SetScript("OnMouseWheel", function(_, delta)
+      slider:SetValue(slider:GetValue() - delta * 60)
+    end)
+
+    -- hover tooltip: map cursor x (relative to the scrolled content) to a day
+    -- column and show its pre-built text. One handler, no per-bar frames.
+    scroller:EnableMouse(true)
+    scroller:SetScript("OnLeave", function(self)
+      GameTooltip:Hide()
+      self._hoverIdx = nil
+    end)
+    scroller:SetScript("OnUpdate", function(self)
+      local cols, cw = content.cols, content.colWidth
+      if not cols or not cw or cw <= 0 or not self:IsMouseOver() then
+        if self._hoverIdx then GameTooltip:Hide(); self._hoverIdx = nil end
+        return
+      end
+      local left = content:GetLeft()
+      if not left then return end
+      local mx = GetCursorPosition() / self:GetEffectiveScale()
+      local idx = math.floor((mx - left) / cw) + 1
+      local text = cols[idx]
+      if not text then
+        if self._hoverIdx then GameTooltip:Hide(); self._hoverIdx = nil end
+        return
+      end
+      if idx ~= self._hoverIdx then
+        self._hoverIdx = idx
+        GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
+        GameTooltip:SetText(text)
+        GameTooltip:Show()
+      end
+    end)
+  end
+  for i = 1, texUsed do texPool[i]:Hide() end
+  for i = 1, fsUsed do fsPool[i]:Hide() end
+  texUsed, fsUsed = 0, 0
+  scroller.text:SetText("")
+  scroller._hoverIdx = nil
+  content.cols = {}       -- per-column tooltip text, filled during the draw
+  content.colWidth = nil  -- pixel width of one day column, for x -> column math
+  scroller:Show()
+  return content
+end
+
+-- Point the scrollbar at a freshly drawn canvas and jump to the most recent
+-- (right) edge. Hides the bar when everything fits in the viewport.
+local function apply_scroll(content_width)
+  local range = math.max(0, content_width - GRAPH_WIDTH)
+  slider:SetMinMaxValues(0, range)
+  slider:SetValue(range)
+  scroller:SetHorizontalScroll(range)
+  if range > 0 then slider:Show() else slider:Hide() end
+end
+
+-- Format a single data value for a tooltip line, matching the chart's units.
+local function format_value(v, valType)
+  if valType == "time" then
+    return math.floor(v / 3600 + 0.5).." h"
+  elseif valType == "gold" then
+    return math.floor(v / 10000 + 0.5).." g"
+  else
+    return tostring(math.floor(v + 0.5))
+  end
+end
+
+-- Widen a chart's end timestamp so it always spans at least MIN_CHART_DAYS
+-- columns from start_ts. Keeps a fresh install from drawing a single wide bar.
+local function min_stop(start_ts, stop_ts)
+  local floor_ts = start_ts + (MIN_CHART_DAYS - 1) * 86400
+  if stop_ts < floor_ts then
+    return floor_ts
+  end
+  return stop_ts
 end
 
 function setupButton(btn)
-	btn:SetWidth(100)
-	btn:SetHeight(24)
-	btn:SetNormalFontObject("GameFontNormal")
-	local ntex = btn:CreateTexture()
-	ntex:SetTexture("Interface/Buttons/UI-Panel-Button-Up")
-	ntex:SetTexCoord(0, 0.625, 0, 0.6875)
-	ntex:SetAllPoints()	
-	btn:SetNormalTexture(ntex)
+  btn:SetWidth(100)
+  btn:SetHeight(24)
+  btn:SetNormalFontObject("GameFontNormal")
+  local ntex = btn:CreateTexture()
+  ntex:SetTexture("Interface/Buttons/UI-Panel-Button-Up")
+  ntex:SetTexCoord(0, 0.625, 0, 0.6875)
+  ntex:SetAllPoints()
+  btn:SetNormalTexture(ntex)
 
-	local htex = btn:CreateTexture()
-	htex:SetTexture("Interface/Buttons/UI-Panel-Button-Highlight")
-	htex:SetTexCoord(0, 0.625, 0, 0.6875)
-	htex:SetAllPoints()
-	btn:SetHighlightTexture(htex)
+  local htex = btn:CreateTexture()
+  htex:SetTexture("Interface/Buttons/UI-Panel-Button-Highlight")
+  htex:SetTexCoord(0, 0.625, 0, 0.6875)
+  htex:SetAllPoints()
+  btn:SetHighlightTexture(htex)
 
-	local ptex = btn:CreateTexture()
-	ptex:SetTexture("Interface/Buttons/UI-Panel-Button-Down")
-	ptex:SetTexCoord(0, 0.625, 0, 0.6875)
-	ptex:SetAllPoints()
-	btn:SetPushedTexture(ptex)
+  local ptex = btn:CreateTexture()
+  ptex:SetTexture("Interface/Buttons/UI-Panel-Button-Down")
+  ptex:SetTexCoord(0, 0.625, 0, 0.6875)
+  ptex:SetAllPoints()
+  btn:SetPushedTexture(ptex)
 end
 
 -- prevent show 'time played' msg in chat when it requested by addon
@@ -233,185 +498,79 @@ function saveLevelInfo()
   local player_level = UnitLevel("player")
   local timestamp = time()
   local dt = date('%Y-%m-%d %H:%M:%S', timestamp)
-  if not CHRONICLE_DB[REALM][PLAYER]['levels'] then
-    CHRONICLE_DB[REALM][PLAYER]['levels'] = {}
-  end  
-  if not CHRONICLE_DB[REALM][PLAYER]['levels'][player_level] then
-    CHRONICLE_DB[REALM][PLAYER]['levels'][player_level] = {}
+  local lvl = ensure_path(CHRONICLE_DB, REALM, PLAYER, 'levels', player_level)
+  if not lvl['ding_at'] then
+    lvl['ding_at'] = timestamp
   end
-  if not CHRONICLE_DB[REALM][PLAYER]['levels'][player_level]['ding_at'] then
-    CHRONICLE_DB[REALM][PLAYER]['levels'][player_level]['ding_at'] = timestamp
+  if not lvl['ding_at_str'] then
+    lvl['ding_at_str'] = dt
   end
-  if not CHRONICLE_DB[REALM][PLAYER]['levels']
-    [player_level]['ding_at_str'] then
-    CHRONICLE_DB[REALM][PLAYER]['levels']
-      [player_level]['ding_at_str'] = dt 
-  end
-end
-
-function save_prof_info(prof_id)
-  local ts = time()
-  local dt = date('%Y-%m-%d %H:%M:%S', ts)
-  Y = date('%Y', ts)
-  m = date('%m', ts)
-  d = date('%d', ts)
-  name, icon, skillLvl, maxSkillLevel, numAbilities, spelloffset,
-    skillLine, skillModifier, specializationIndex,
-    specializationOffset = GetProfessionInfo(prof_id)
-  prof_name_en = SKILL_LINES[skillLine]
-
-  if not CHRONICLE_DB[REALM][PLAYER]['profs'] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'] = {}
-  end  
-  if not CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en] = {}
-  end  
-  if not CHRONICLE_DB[REALM][PLAYER]['profs']
-    [prof_name_en]['name'] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]['name'] = prof_name_en
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['profs']
-    [prof_name_en][Y] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en][Y] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['profs']
-    [prof_name_en][Y][m] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en][Y][m] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['profs']
-    [prof_name_en][Y][m][d] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en][Y][m][d] = {}
-  end
-  local cur_skill = 0
-  if CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]['cur_skill'] then
-    cur_skill = CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]['cur_skill']
-  end
-  if skillLvl > cur_skill then
-    if not CHRONICLE_DB[REALM][PLAYER]['profs']
-      [prof_name_en][Y][m][d][skillLvl] then
-      CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en][Y][m][d][skillLvl] = {}
-    end
-    if not CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en][Y][m][d][skillLvl]['ts'] then
-      CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]
-        [Y][m][d][skillLvl]['ts'] = ts
-    end
-  end
-  CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]['cur_skill'] = skillLvl
-end
-
-function save_prof_classic(prof_name, skillLvl)
-  local ts = time()
-  local dt = date('%Y-%m-%d %H:%M:%S', ts)
-  Y = date('%Y', ts)
-  m = date('%m', ts)
-  d = date('%d', ts)
-
-  if not CHRONICLE_DB[REALM][PLAYER]['profs'] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'] = {}
-  end  
-  if not CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name] = {}
-  end  
-  if not CHRONICLE_DB[REALM][PLAYER]['profs']
-    [prof_name]['name'] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name]['name'] = prof_name
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['profs']
-    [prof_name][Y] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name][Y] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['profs']
-    [prof_name][Y][m] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name][Y][m] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['profs']
-    [prof_name][Y][m][d] then
-    CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name][Y][m][d] = {}
-  end
-  local cur_skill = 0
-  if CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name]['cur_skill'] then
-    cur_skill = CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name]['cur_skill']
-  end
-  if skillLvl > cur_skill then
-    if not CHRONICLE_DB[REALM][PLAYER]['profs']
-      [prof_name][Y][m][d][skillLvl] then
-      CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name][Y][m][d][skillLvl] = {}
-    end
-    if not CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name][Y][m][d][skillLvl]['ts'] then
-      CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name]
-        [Y][m][d][skillLvl]['ts'] = ts
-    end
-  end
-  CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name]['cur_skill'] = skillLvl
 end
 
 function handle_prof_info()
-  prof1, prof2, archaeology, fishing, cooking, firstAid = GetProfessions()
-  prof_list = {prof1, prof2, archaeology, fishing, cooking, firstAid}
-  for _, prof_id in pairs(prof_list) do
+  local prof1, prof2, archaeology, fishing, cooking, firstAid = GetProfessions()
+  for _, prof_id in pairs({prof1, prof2, archaeology, fishing, cooking, firstAid}) do
     if prof_id then
-      save_prof_info(prof_id)
+      local _, _, skillLvl, _, _, _, skillLine = GetProfessionInfo(prof_id)
+      save_prof(SKILL_LINES[skillLine], skillLvl)
     end
   end
 end
 
 -- Thanks to cocedrivers ( https://www.wowinterface.com/forums/member.php?u=199582 )
 function handle_profs_classic()
-	local section, primary, secondary, weapons, other = 0, {}, {}, {}, {}
-	for i = 1, GetNumSkillLines() do
-		local skillName, isHeader, _, skillRank, _, _, skillMaxRank = GetSkillLineInfo(i)
-		if isHeader then
-			section = section + 1
-			if section == 2 then
-				primary.n = skillName
-			elseif section == 3 then
-				secondary.n = skillName
-			elseif section == 4 then
-				weapons.n = skillName
-			end
-		else
-			tinsert( section == 2 and primary or section == 3 and secondary or section == 4 and weapons or other,  {skillName,skillRank,skillMaxRank} )
-		end
-	end
-	--for i = 1, #primary do
-	--    print('primary', unpack( primary[i] ) )
-	--end
-	--print('secondary', #secondary)
-	for i = 1, #secondary do
-		--for key, value in pairs(secondary[i]) do
-		--	print('key/val:', key, value)
-		--end
-		--print('secondary', secondary[i][1], secondary[i][2])
-    save_prof_classic(secondary[i][1], secondary[i][2])
-	end
+  local section, primary, secondary, weapons, other = 0, {}, {}, {}, {}
+  for i = 1, GetNumSkillLines() do
+    local skillName, isHeader, _, skillRank, _, _, skillMaxRank = GetSkillLineInfo(i)
+    if isHeader then
+      section = section + 1
+      if section == 2 then
+        primary.n = skillName
+      elseif section == 3 then
+        secondary.n = skillName
+      elseif section == 4 then
+        weapons.n = skillName
+      end
+    else
+      tinsert( section == 2 and primary or section == 3 and secondary or section == 4 and weapons or other,  {skillName,skillRank,skillMaxRank} )
+    end
+  end
+  for i = 1, #secondary do
+    save_prof(canonical_prof(secondary[i][1]), secondary[i][2])
+  end
 end
 
 function handle_quests()
-  local qdone = count_quests_completed()
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]["q_done"] = qdone
+  today_data()["q_done"] = count_quests_completed()
 end
 
 function count_quests_completed()
-  local i = 0
+  -- Fast path: one call returns every completed quest id.
+  if CAPS.getAllCompletedQuests then
+    return #CAPS.getAllCompletedQuests()
+  end
+  -- Fallback for clients without the bulk API: probe each quest id in turn.
+  -- CAPS.isQuestCompleted resolves to C_QuestLog.IsQuestFlaggedCompleted on
+  -- modern/Classic clients, or the global IsQuestFlaggedCompleted on old ones.
   local count = 0
-  while i < MAX_QUESTS_NUMBER do
-    -- CAPS.isQuestCompleted resolves to C_QuestLog.IsQuestFlaggedCompleted on
-    -- modern/Classic clients, or the global IsQuestFlaggedCompleted on old ones.
-    r = CAPS.isQuestCompleted(i)
-    if r then
+  for i = 0, MAX_QUESTS_NUMBER - 1 do
+    if CAPS.isQuestCompleted(i) then
       count = count + 1
     end
-    i = i + 1
   end
   return count
 end
 
-C_Timer.NewTicker(3, function()
+-- Collect once every 10s. This was 3s, which was needlessly aggressive: none
+-- of these values change faster than a person can act, and today_played / the
+-- clock / the midnight rollover are computed from wall-clock time, not from the
+-- tick count, so a longer interval doesn't affect their accuracy.
+C_Timer.NewTicker(10, function()
   local ts = time()
   YEAR = date('%Y', ts)
   MONTH = date('%m', ts)
   DAY = date('%d', ts)
-  
+
   handle_date_change()
   handle_today_played()
   handle_today_hks()
@@ -436,9 +595,10 @@ C_Timer.NewTicker(60, request_time_played)
 function frame:TIME_PLAYED_MSG(timePlayed, timePlayedAtLevel)
   local player_level = UnitLevel("player")
   LATEST_TIME_PLAYED = timePlayed
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]["time_played"] = timePlayed
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]["time_played_at_level"] = timePlayedAtLevel
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]["level"] = player_level
+  local t = today_data()
+  t["time_played"] = timePlayed
+  t["time_played_at_level"] = timePlayedAtLevel
+  t["level"] = player_level
 end
 
 -- Capture time played on login and on logout/zone changes so the chart stays
@@ -472,13 +632,9 @@ function frame:ADDON_LOADED()
   buttonQ:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
   buttonQ:SetText("Quests")
   buttonQ:SetScript("OnClick", function()
-    cnt = count_quests_completed()
-    if my_frame then
-      my_frame:Hide()
-      my_frame.used = nil
-    end
-    my_frame = create_frame()
-    my_frame.text:SetText("Total quests completed: "..cnt)
+    local cnt = count_quests_completed()
+    prepare_content()
+    scroller.text:SetText("Total quests completed: "..cnt)
     draw_quests_done()
   end)
   setupButton(buttonQ)
@@ -499,122 +655,17 @@ function frame:ADDON_LOADED()
   setupButton(buttonHKs)
 
   btn_vpos = btn_vpos - btn_vpos_offset
-  --buttonAchievs:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-  --buttonAchievs:SetText("Achievements")
-  --buttonAchievs:SetScript("OnClick", function()
-  --  draw_achievs()
-  --end)
-  --setupButton(buttonAchievs)
 
-  local closeButton = CreateFrame("Button", nul, frameTitle)
+  local closeButton = CreateFrame("Button", nil, frameTitle)
   closeButton:SetPoint("TOPRIGHT", frameTitle, -2, 0)
   closeButton:SetText("x")
-  closeButton:SetScript("OnClick", function() 
+  closeButton:SetScript("OnClick", function()
     frame:Hide()
   end)
   setupButton(closeButton)
   closeButton:SetWidth(25)
 
   if CHRONICLE_DB[REALM][PLAYER]['profs'] then
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Blacksmith'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonBS:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonBS:SetText("Blacksmith")
-    --  buttonBS:SetScript("OnClick", function()
-    --    draw_prof("Blacksmith")
-    --  end)
-    --  setupButton(buttonBS)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Mining'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonMining:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonMining:SetText("Mining")
-    --  buttonMining:SetScript("OnClick", function()
-    --    draw_prof("Mining")
-    --  end)
-    --  setupButton(buttonMining)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Alchemy'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonAlchemy:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonAlchemy:SetText("Alchemy")
-    --  buttonAlchemy:SetScript("OnClick", function()
-    --    draw_prof("Alchemy")
-    --  end)
-    --  setupButton(buttonAlchemy)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Enchanting'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonEnchanting:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonEnchanting:SetText("Enchanting")
-    --  buttonEnchanting:SetScript("OnClick", function()
-    --    draw_prof("Enchanting")
-    --  end)
-    --  setupButton(buttonEnchanting)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Engineer'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonEngineer:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonEngineer:SetText("Engineer")
-    --  buttonEngineer:SetScript("OnClick", function()
-    --    draw_prof("Engineer")
-    --  end)
-    --  setupButton(buttonEngineer)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Herbalism'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonHerbalism:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonHerbalism:SetText("Herbalism")
-    --  buttonHerbalism:SetScript("OnClick", function()
-    --    draw_prof("Herbalism")
-    --  end)
-    --  setupButton(buttonHerbalism)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Inscription'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonInscription:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonInscription:SetText("Inscription")
-    --  buttonInscription:SetScript("OnClick", function()
-    --    draw_prof("Inscription")
-    --  end)
-    --  setupButton(buttonInscription)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Jewelcrafting'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonJewelcrafting:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonJewelcrafting:SetText("Jewelcrafting")
-    --  buttonJewelcrafting:SetScript("OnClick", function()
-    --    draw_prof("Jewelcrafting")
-    --  end)
-    --  setupButton(buttonJewelcrafting)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Leatherworking'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonLeatherworking:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonLeatherworking:SetText("Leatherworking")
-    --  buttonLeatherworking:SetScript("OnClick", function()
-    --    draw_prof("Leatherworking")
-    --  end)
-    --  setupButton(buttonLeatherworking)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Skinning'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonSkinning:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonSkinning:SetText("Skinning")
-    --  buttonSkinning:SetScript("OnClick", function()
-    --    draw_prof("Skinning")
-    --  end)
-    --  setupButton(buttonSkinning)
-    --end
-    --if CHRONICLE_DB[REALM][PLAYER]['profs']['Tailoring'] then
-    --  btn_vpos = btn_vpos - btn_vpos_offset
-    --  buttonTailoring:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    --  buttonTailoring:SetText("Tailoring")
-    --  buttonTailoring:SetScript("OnClick", function()
-    --    draw_prof("Tailoring")
-    --  end)
-    --  setupButton(buttonTailoring)
-    --end
     if CHRONICLE_DB[REALM][PLAYER]['profs']['Cooking'] then
       btn_vpos = btn_vpos - btn_vpos_offset
       buttonCooking:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
@@ -643,60 +694,24 @@ function frame:ADDON_LOADED()
       setupButton(buttonFirstAid)
     end
   end
-  --btn_vpos = btn_vpos - btn_vpos_offset
-  --buttonClear:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-  --buttonClear:SetText("Clear")
-  --buttonClear:SetScript("OnClick", function()
-  --  if my_frame then
-  --    my_frame:Hide()
-  --    my_frame.used = nil
-  --    frameTitle.text:SetText("Chronicle")
-  --  end
-  --end)
-  --setupButton(buttonClear)
   -- end buttons
-
 end
 
 function handle_money()
-  copper = GetMoney()
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]['money'] = copper
+  today_data()['money'] = GetMoney()
 end
 
 function handle_achievements()
-  points = GetTotalAchievementPoints()
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]
-    ['achievs'] = points 
+  today_data()['achievs'] = GetTotalAchievementPoints()
 end
 
 function init_db()
-  ts = time()
-  YEAR = date('%Y', ts)
-  MONTH = date('%m', ts)
-  DAY = date('%d', ts)
-  if not CHRONICLE_DB[REALM] then
-    CHRONICLE_DB[REALM] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER] then
-    CHRONICLE_DB[REALM][PLAYER] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['data'] then
-    CHRONICLE_DB[REALM][PLAYER]['data'] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['data'][YEAR] then
-    CHRONICLE_DB[REALM][PLAYER]['data'][YEAR] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH] then
-    CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH] = {}
-  end
-  if not CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY] then
-    CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY] = {}
-  end
+  YEAR, MONTH, DAY = ymd(time())
+  ensure_path(CHRONICLE_DB, REALM, PLAYER, 'data', YEAR, MONTH, DAY)
 end
 
 function handle_date_change()
-  ts = time()
-  local day = date('%d', ts)
+  local day = date('%d', time())
   if day ~= LOGGED_DAY then
     init_db()
     init_today_hks()
@@ -707,421 +722,231 @@ end
 
 function init_today_played()
   LOGGED_TS = time()
-  if not CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]['today_played'] then
-    CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]['today_played'] = 0
+  local t = today_data()
+  if not t['today_played'] then
+    t['today_played'] = 0
   end
-  LOGGED_PLAYED_TODAY = CHRONICLE_DB[REALM][PLAYER]['data']
-    [YEAR][MONTH][DAY]['today_played']
+  LOGGED_PLAYED_TODAY = t['today_played']
 end
 
 function init_today_hks()
   local honorableKills, dishonorableKills, highestRank = GetPVPLifetimeStats()
   LOGGED_HKS_ALL = honorableKills
-  if not CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]['today_hks'] then
-    CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]['today_hks'] = 0
+  local t = today_data()
+  if not t['today_hks'] then
+    t['today_hks'] = 0
   end
-  LOGGED_HKS_TODAY = CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]['today_hks']
+  LOGGED_HKS_TODAY = t['today_hks']
 end
 
 function handle_today_played()
-  local cur_ts = time() 
-  today_played = cur_ts - LOGGED_TS + LOGGED_PLAYED_TODAY
-  CHRONICLE_DB[REALM][PLAYER]['data']
-    [YEAR][MONTH][DAY]['today_played'] = today_played
+  local cur_ts = time()
+  today_data()['today_played'] = cur_ts - LOGGED_TS + LOGGED_PLAYED_TODAY
 end
 
 function handle_today_hks()
   local honorableKills, dishonorableKills, highestRank = GetPVPLifetimeStats()
-  local today_hks = honorableKills - LOGGED_HKS_ALL + LOGGED_HKS_TODAY
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]['today_hks'] = today_hks
+  today_data()['today_hks'] = honorableKills - LOGGED_HKS_ALL + LOGGED_HKS_TODAY
 end
 
 function count_hk_total()
-  honorableKills, dishonorableKills, highestRank = GetPVPLifetimeStats()
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]['hk_total'] = honorableKills
+  local honorableKills, dishonorableKills, highestRank = GetPVPLifetimeStats()
+  today_data()['hk_total'] = honorableKills
 end
-function get_line_width(start_ts, stop_ts)
-  local start_date_str = date('%Y-%m-%d', start_ts)
-  local stop_date_str = date('%Y-%m-%d', stop_ts)
-  local w = math.floor((stop_ts - start_ts) / 86400) + 1
-  if w > 1 then
-    w = (GRAPH_WIDTH - 11) / w
-  else
-    w = GRAPH_WIDTH - 11
+
+-- Generic day-series bar chart for a numeric field in the daily data table.
+-- opts fields:
+--   title             -- window title
+--   valType           -- grid-label mode passed to draw_grid_lines
+--   label(maxVal)     -- returns the chart-title string
+--   stopTs(start_ts)  -- returns the last timestamp to plot
+--   requireTimePlayed -- if true, show "not ready" until /played has arrived
+local function draw_chart(field, opts)
+  frameTitle.text:SetText(opts.title)
+  local MAX_VAL = get_max_val(field)
+  chartTitle.text:SetText(opts.label(MAX_VAL))
+  local height_mod = MAX_GRAPH_HEIGHT / MAX_VAL
+  prepare_content()
+  if opts.requireTimePlayed and not LATEST_TIME_PLAYED then
+    scroller.text:SetText("Data is not ready yet. Please wait couple of seconds and try again")
+    return
   end
-  return w
-  --print('line width between', start_date_str, 'and', stop_date_str)
+  local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
+  local stop_ts = min_stop(start_ts, opts.stopTs(start_ts))
+  local days = math.floor((stop_ts - start_ts) / 86400) + 1
+  local col_width = chart_col_width(days)
+  local content_width = math.max(days * col_width, GRAPH_WIDTH)
+  content:SetWidth(content_width)
+  content.colWidth = col_width
+  draw_grid_lines(MAX_VAL, opts.valType, start_ts, days, col_width, content_width)
+  local perc_use = nil
+  local t = start_ts
+  for di = 0, days - 1 do
+    local line = chart_texture()
+    line:SetDrawLayer("ARTWORK")
+    line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
+    local y, m, d = ymd(t)
+    local tp = day_value(y, m, d, field)
+    if tp then
+      perc_use = tp * height_mod
+      line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
+    end
+    if perc_use then
+      line:SetSize(col_width, perc_use)
+      line:SetPoint("BOTTOMLEFT", content, di * col_width, 10)
+      content.cols[di + 1] =
+        date('%Y.%m.%d', t)..": "..(tp and format_value(tp, opts.valType) or "-")
+    end
+    t = t + 86400
+  end
+  apply_scroll(content_width)
 end
+
 function draw_time_played()
-  frameTitle.text:SetText("Chronicle - Time played")
-  MAX_VAL = get_max_val('time_played')
-  hours = math.floor(MAX_VAL / 3600 + 0.5)
-  chartTitle.text:SetText(hours.. " hours played")
-  height_mod = MAX_GRAPH_HEIGHT / MAX_VAL
-  if LATEST_TIME_PLAYED then
-    if my_frame then
-      my_frame:Hide()
-      my_frame.used = nil
-    end
-    my_frame = create_frame()
-    start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-    stop_ts = time()
-    diff = stop_ts - start_ts
-    week = 3600 * 24 * 7
-    if diff < week then
-	stop_ts = start_ts + week
-    end
-    line_width = get_line_width(start_ts, stop_ts)
-    x_pos = 0
-    draw_grid_lines(my_frame, MAX_VAL, "time", start_ts, stop_ts)
-    local perc_use = nil
-    -- dirty way to go through dates
-    while start_ts <= stop_ts do
-      local line = my_frame:CreateTexture()
-      line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
-      l_year = date('%Y', start_ts)
-      l_month = date('%m', start_ts)
-      l_day = date('%d', start_ts)
-      if CHRONICLE_DB[REALM][PLAYER]['data'][l_year] then
-        if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month] then
-          if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day] then
-          local tp = CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day]
-            ['time_played']
-            if tp then
-              perc = tp * height_mod
-              line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
-              perc_use = perc
-            end
-          end
-        end
-      end
-      if perc_use then
-        line:SetSize(line_width, perc_use)
-        line:SetPoint("BOTTOMLEFT", my_frame, x_pos, 10)
-        x_pos = x_pos + line_width
-      end
-      start_ts = start_ts + 86400
-    end
-  else
-    frameTextInfo.text:SetText("Data is not ready yet. Please wait couple of seconds and try again")
-  end
+  current_draw = draw_time_played
+  draw_chart('time_played', {
+    title = "Chronicle - Time played",
+    valType = "time",
+    requireTimePlayed = true,
+    label = function(v) return math.floor(v / 3600 + 0.5).." hours played" end,
+    stopTs = function() return time() end,
+  })
 end
 
 function draw_quests_done()
-  MAX_VAL = get_max_val('q_done')
-  frameTitle.text:SetText("Chronicle - Quests")
-  chartTitle.text:SetText(MAX_VAL.. " quests done")
-  height_mod = MAX_GRAPH_HEIGHT / MAX_VAL
-  --MAX_QUESTS = 1000
-  if my_frame then
-    my_frame:Hide()
-    my_frame.used = nil
-  end
-  my_frame = create_frame()
-  x_pos = 0
-  start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  stop_ts = time() + 86400
-  line_width = get_line_width(start_ts, stop_ts)
-  x_pos = 0
-  local perc_use = nil
-  draw_grid_lines(my_frame, MAX_VAL, "quests", start_ts, stop_ts)
-  -- dirty way to go through dates
-  while start_ts <= stop_ts do
-    local line = my_frame:CreateTexture()
-    line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
-    l_year = date('%Y', start_ts)
-    l_month = date('%m', start_ts)
-    l_day = date('%d', start_ts)
-    if CHRONICLE_DB[REALM][PLAYER]['data'][l_year] then
-      if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month] then
-        if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day] then
-        local tp = CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day]
-          ['q_done']
-          if tp then
-            perc = tp * height_mod
-            line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
-            perc_use = perc
-          end
-        end
-      end
-    end
-    if perc_use then
-      line:SetSize(line_width, perc_use)
-      line:SetPoint("BOTTOMLEFT", my_frame, x_pos, 10)
-      x_pos = x_pos + line_width
-    end
-    start_ts = start_ts + 86400
-  end
-end
-
-function draw_prof(prof_name_en)
-  frameTitle.text:SetText("Chronicle - Professions")
-  chartTitle.text:SetText(prof_name_en)
-  height_mod = MAX_GRAPH_HEIGHT / MAX_VAL
-  if LATEST_TIME_PLAYED then
-    if my_frame then
-      my_frame:Hide()
-      my_frame.used = nil
-    end
-    my_frame = create_frame()
-    local cur_skill = 0
-    local prev_skill = 0
-    x_pos = 0
-    start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-    keep_going = true
-    while (start_ts <= stop_ts) and keep_going do
-      l_year = date('%Y', start_ts)
-      l_month = date('%m', start_ts)
-      l_day = date('%d', start_ts)
-      if CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]
-          [l_year] then
-        if CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]
-            [l_year][l_month] then
-          if CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]
-              [l_year][l_month][l_day] then
-            for a, b in pairs(CHRONICLE_DB[REALM][PLAYER]['profs']
-                [prof_name_en][l_year][l_month][l_day]) do
-              keep_going = false
-              break
-            end
-          end
-        end
-      end
-      if keep_going then
-        start_ts = start_ts + 86400
-      end
-    end
-    stop_ts = time()
-    diff = stop_ts - start_ts
-    --week = 3600 * 24 * 7
-    --if diff < week then
-    --  stop_ts = start_ts + week
-    --end
-    line_width = get_line_width(start_ts, stop_ts)
-    x_pos = 0
-    local perc_use = nil
-    draw_grid_lines(my_frame, MAX_PROF_SKILL, "prof", start_ts, stop_ts)
-    -- dirty way to go through dates
-    while start_ts <= stop_ts do
-      local line = my_frame:CreateTexture()
-      line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
-      l_year = date('%Y', start_ts)
-      l_month = date('%m', start_ts)
-      l_day = date('%d', start_ts)
-      --print('tick', l_year, l_month, l_day)
-      prev_skill = cur_skill
-      if CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]
-        [l_year] then
-        if CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]
-          [l_year][l_month] then
-          if CHRONICLE_DB[REALM][PLAYER]['profs'][prof_name_en]
-            [l_year][l_month][l_day] then
-            for a, b in pairs(CHRONICLE_DB[REALM][PLAYER]['profs']
-              [prof_name_en][l_year][l_month][l_day]) do
-              if a > cur_skill then
-                cur_skill = a
-              end
-            end
-          end
-        end
-      end
-      if cur_skill ~= prev_skill then
-        line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
-      else
-        line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
-      end
-      perc = cur_skill / MAX_PROF_SKILL * 100
-      line_h = MAX_GRAPH_HEIGHT / 100 * perc
-      line:SetSize(line_width, line_h)
-      line:SetPoint("BOTTOMLEFT", my_frame, x_pos, 10)
-      x_pos = x_pos + line_width
-      start_ts = start_ts + 86400
-    end
-  else
-    frameTextInfo.text:SetText("Data is not ready yet. Please wait couple of seconds and try again")
-  end
+  current_draw = draw_quests_done
+  draw_chart('q_done', {
+    title = "Chronicle - Quests",
+    valType = "quests",
+    label = function(v) return v.." quests done" end,
+    stopTs = function() return time() + 86400 end,
+  })
 end
 
 function draw_gold()
-  frameTitle.text:SetText("Chronicle - Gold")
-  MAX_VAL = get_max_val('money')
-  max_gold = math.floor(MAX_VAL / 10000 + 0.5)
-  chartTitle.text:SetText("Maximum gold amount - "..max_gold)
-  height_mod = MAX_GRAPH_HEIGHT / MAX_VAL
-  if my_frame then
-    my_frame:Hide()
-    my_frame.used = nil
-  end
-  my_frame = create_frame()
-  x_pos = 0
-  start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  stop_ts = time()
-  line_width = get_line_width(start_ts, stop_ts)
-  x_pos = 0
-  local perc_use = nil
-  draw_grid_lines(my_frame, MAX_VAL, "gold", start_ts, stop_ts)
-  -- dirty way to go through dates
-  while start_ts <= stop_ts do
-    local line = my_frame:CreateTexture()
-    line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
-    l_year = date('%Y', start_ts)
-    l_month = date('%m', start_ts)
-    l_day = date('%d', start_ts)
-    if CHRONICLE_DB[REALM][PLAYER]['data'][l_year] then
-      if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month] then
-        if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day] then
-        local tp = CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day]
-          ['money']
-          if tp then
-            perc = tp * height_mod
-            line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
-            perc_use = perc
-          end
-        end
-      end
-    end
-    if perc_use then
-      line:SetSize(line_width, perc_use)
-      line:SetPoint("BOTTOMLEFT", my_frame, x_pos, 10)
-      x_pos = x_pos + line_width
-    end
-    start_ts = start_ts + 86400
-  end
+  current_draw = draw_gold
+  draw_chart('money', {
+    title = "Chronicle - Gold",
+    valType = "gold",
+    label = function(v) return "Maximum gold amount - "..math.floor(v / 10000 + 0.5) end,
+    stopTs = function() return time() end,
+  })
 end
 
 function draw_achievs()
-  frameTitle.text:SetText("Chronicle - Achievements")
-  MAX_VAL = get_max_val('achievs')
-  chartTitle.text:SetText(MAX_VAL.." achievents")
-  height_mod = MAX_GRAPH_HEIGHT / MAX_VAL
-  if my_frame then
-    my_frame:Hide()
-    my_frame.used = nil
-  end
-  my_frame = create_frame()
-  x_pos = 0
-  start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  stop_ts = time()
-  line_width = get_line_width(start_ts, stop_ts)
-  x_pos = 0
-  local perc_use = nil
-  draw_grid_lines(my_frame, MAX_VAL, "achievs", start_ts, stop_ts)
-  -- dirty way to go through dates
-  while start_ts <= stop_ts do
-    local line = my_frame:CreateTexture()
-    line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
-    l_year = date('%Y', start_ts)
-    l_month = date('%m', start_ts)
-    l_day = date('%d', start_ts)
-    if CHRONICLE_DB[REALM][PLAYER]['data'][l_year] then
-      if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month] then
-        if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day] then
-        local tp = CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day]
-          ['achievs']
-          if tp then
-            perc = tp * height_mod
-            line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
-            perc_use = perc
-          end
-        end
-      end
-    end
-    if perc_use then
-      line:SetSize(line_width, perc_use)
-      line:SetPoint("BOTTOMLEFT", my_frame, x_pos, 10)
-      x_pos = x_pos + line_width
-    end
-    start_ts = start_ts + 86400
-  end
+  current_draw = draw_achievs
+  draw_chart('achievs', {
+    title = "Chronicle - Achievements",
+    valType = "achievs",
+    label = function(v) return v.." achievents" end,
+    stopTs = function() return time() end,
+  })
 end
 
 function draw_hks()
-  frameTitle.text:SetText("Chronicle - Honorable kills")
-  MAX_VAL = get_max_val('hk_total')
-  chartTitle.text:SetText("Total honorable kills - "..MAX_VAL)
-  height_mod = MAX_GRAPH_HEIGHT / MAX_VAL
-  if my_frame then
-    my_frame:Hide()
-    my_frame.used = nil
+  current_draw = draw_hks
+  draw_chart('hk_total', {
+    title = "Chronicle - Honorable kills",
+    valType = "hk_total",
+    label = function(v) return "Total honorable kills - "..v end,
+    stopTs = function() return time() end,
+  })
+end
+
+function draw_prof(prof_name_en)
+  current_draw = function() draw_prof(prof_name_en) end
+  frameTitle.text:SetText("Chronicle - Professions")
+  chartTitle.text:SetText(prof_name_en)
+  prepare_content()
+  if not LATEST_TIME_PLAYED then
+    scroller.text:SetText("Data is not ready yet. Please wait couple of seconds and try again")
+    return
   end
-  my_frame = create_frame()
-  x_pos = 0
-  start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  stop_ts = time()
-  line_width = get_line_width(start_ts, stop_ts)
-  x_pos = 0
-  local perc_use = nil
-  draw_grid_lines(my_frame, MAX_VAL, "hk_total", start_ts, stop_ts)
-  -- dirty way to go through dates
-  while start_ts <= stop_ts do
-    local line = my_frame:CreateTexture()
-    line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
-    l_year = date('%Y', start_ts)
-    l_month = date('%m', start_ts)
-    l_day = date('%d', start_ts)
-    if CHRONICLE_DB[REALM][PLAYER]['data'][l_year] then
-      if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month] then
-        if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day] then
-        local tp = CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day]
-          ['hk_total']
-          if tp then
-            perc = tp * height_mod
-            line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
-            perc_use = perc
-          end
+  local cur_skill = 0
+  local prev_skill = 0
+  local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
+  local stop_ts = time()
+  local keep_going = true
+  -- skip forward to the first day that has any profession data
+  while (start_ts <= stop_ts) and keep_going do
+    local l_year, l_month, l_day = ymd(start_ts)
+    local dday = prof_day_data(prof_name_en, l_year, l_month, l_day)
+    if dday then
+      for a, b in pairs(dday) do
+        keep_going = false
+        break
+      end
+    end
+    if keep_going then
+      start_ts = start_ts + 86400
+    end
+  end
+  stop_ts = min_stop(start_ts, stop_ts)
+  local days = math.floor((stop_ts - start_ts) / 86400) + 1
+  local col_width = chart_col_width(days)
+  local content_width = math.max(days * col_width, GRAPH_WIDTH)
+  content:SetWidth(content_width)
+  content.colWidth = col_width
+  draw_grid_lines(MAX_PROF_SKILL, "prof", start_ts, days, col_width, content_width)
+  local t = start_ts
+  for di = 0, days - 1 do
+    local line = chart_texture()
+    line:SetDrawLayer("ARTWORK")
+    local l_year, l_month, l_day = ymd(t)
+    prev_skill = cur_skill
+    local dday = prof_day_data(prof_name_en, l_year, l_month, l_day)
+    if dday then
+      for a, b in pairs(dday) do
+        if a > cur_skill then
+          cur_skill = a
         end
       end
     end
-    if perc_use then
-      line:SetSize(line_width, perc_use)
-      line:SetPoint("BOTTOMLEFT", my_frame, x_pos, 10)
-      x_pos = x_pos + line_width
+    if cur_skill ~= prev_skill then
+      line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
+    else
+      line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
     end
-    start_ts = start_ts + 86400
+    local perc = cur_skill / MAX_PROF_SKILL * 100
+    local line_h = MAX_GRAPH_HEIGHT / 100 * perc
+    line:SetSize(col_width, line_h)
+    line:SetPoint("BOTTOMLEFT", content, di * col_width, 10)
+    content.cols[di + 1] = date('%Y.%m.%d', t)..": "..cur_skill
+    t = t + 86400
   end
+  apply_scroll(content_width)
 end
 
 function get_max_val(name)
-  max_val = 0
-  start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  stop_ts = time() + 86400
+  local max_val = 0
+  local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
+  local stop_ts = time() + 86400
   while start_ts <= stop_ts do
-    l_year = date('%Y', start_ts)
-    l_month = date('%m', start_ts)
-    l_day = date('%d', start_ts)
-    if CHRONICLE_DB[REALM][PLAYER]['data'][l_year] then
-      if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month] then
-        if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day] then
-          if CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day] then
-            local tp = CHRONICLE_DB[REALM][PLAYER]['data'][l_year][l_month][l_day][name]
-            if tp then
-              if tp > max_val then
-                max_val = tp
-              end
-            end
-          end
-        end
-      end
+    local y, m, d = ymd(start_ts)
+    local tp = day_value(y, m, d, name)
+    if tp and tp > max_val then
+      max_val = tp
     end
     start_ts = start_ts + 86400
   end
   if name == 'time_played' then
-	if max_val < 36000 then
-	  max_val = 36000
-	end
+    if max_val < 36000 then
+      max_val = 36000
+    end
   else
-	  if max_val < 10 then
-		  max_val = 10
-	  end
+    if max_val < 10 then
+      max_val = 10
+    end
   end
   return max_val
 end
 
-function draw_grid_lines(frame, max_val, val_type, start_ts, stop_ts)
-  local cur_ts = start_ts
+function draw_grid_lines(max_val, val_type, start_ts, days, col_width, content_width)
+  -- Horizontal value lines span the whole canvas; their value labels sit at the
+  -- left edge (they scroll out of view -- hover a bar for exact values instead).
   local v = 0
   while v <= 10 do
-    cur_val = max_val / 10 * v
+    local cur_val = max_val / 10 * v
     if val_type == "time" then
       cur_val = math.floor(cur_val / 3600 + 0.5)
       cur_val = cur_val.." hours"
@@ -1131,35 +956,35 @@ function draw_grid_lines(frame, max_val, val_type, start_ts, stop_ts)
     else
       cur_val = math.floor(cur_val + 0.5)
     end
-    local v_line = frame:CreateTexture()
+    local v_line = chart_texture()
+    v_line:SetDrawLayer("BACKGROUND")
     v_line:SetColorTexture(0.8, 0.8, 0.8, 0.6)
-    v_line:SetSize(600, 1)
-    v_line:SetPoint("BOTTOMLEFT", frame, 0, v*50+10)
+    v_line:SetSize(content_width, 1)
+    v_line:SetPoint("BOTTOMLEFT", content, 0, v*50+10)
     if v > 0 then
-      v_line.text = frame:CreateFontString(nil, "ARTWORK")
-      v_line.text:SetFont("Fonts\\ARIALN.ttf", 12, "OUTLINE")
-      v_line.text:SetPoint("BOTTOMLEFT", 3, v*50+5)
-      v_line.text:SetText(cur_val)
+      local lbl = chart_fontstring()
+      lbl:SetFont("Fonts\\ARIALN.ttf", 12, "OUTLINE")
+      lbl:SetPoint("BOTTOMLEFT", content, 3, v*50+5)
+      lbl:SetText(cur_val)
     end
     v = v + 1
   end
-  local h = 0
-  while h <= 12 do
-    local h_line = frame:CreateTexture()
+  -- Vertical date lines every ~100px, labelled with that column's date. They
+  -- scroll with the bars, so the axis stays correct at any scroll position.
+  local grid_days = math.max(1, math.ceil(100 / col_width))
+  local di = grid_days
+  while di < days do
+    local x = di * col_width
+    local h_line = chart_texture()
+    h_line:SetDrawLayer("BACKGROUND")
     h_line:SetColorTexture(0.8, 0.8, 0.8, 0.6)
     h_line:SetSize(1, MAX_GRAPH_HEIGHT)
-    h_line:SetPoint("BOTTOMLEFT", frame, h*50, 10)
-    cur_ts = cur_ts + ((stop_ts - start_ts) / 12)
-    cur_dt = date('%Y.%m.%d', cur_ts)
-    if h > 0 then
-      if (h % 2 == 1) then
-        h_line.text = frame:CreateFontString(nil, "ARTWORK")
-        h_line.text:SetFont("Fonts\\ARIALN.ttf", 12, "OUTLINE")
-        h_line.text:SetPoint("BOTTOMLEFT", h*50-22, 10)
-        h_line.text:SetText(cur_dt)
-      end
-    end
-    h = h + 1
+    h_line:SetPoint("BOTTOMLEFT", content, x, 10)
+    local lbl = chart_fontstring()
+    lbl:SetFont("Fonts\\ARIALN.ttf", 12, "OUTLINE")
+    lbl:SetPoint("BOTTOMLEFT", content, x - 22, 10)
+    lbl:SetText(date('%Y.%m.%d', start_ts + di * 86400))
+    di = di + grid_days
   end
 end
 

@@ -4,6 +4,6 @@
 ## Interface: 50504
 ## SavedVariables: CHRONICLE_DB
 ##
-## Version: 0.2.2
+## Version: 0.3.0
 ## Author: Sergei Minaev
 Chronicle.lua
