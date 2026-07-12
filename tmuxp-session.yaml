@@ -1,0 +1,28 @@
+# Конфиг для запуска проекта через Tmuxp (https://github.com/tmux-python/tmuxp).
+# Загрузка сессии:
+# tmuxp load /work/chronicle/tmuxp-session.yaml
+# или: proj chronicle
+
+session_name: chronicle
+start_directory: /work/chronicle
+windows:
+
+- window_name: manage
+  panes:
+    - shell_command: []
+
+- window_name: AI
+  panes:
+    - shell_command:
+      - ./claude.sh
+
+- window_name: code
+  focus: true
+  panes:
+    - shell_command:
+      - vim Chronicle.lua
+
+- window_name: git
+  panes:
+    - shell_command:
+      - git status

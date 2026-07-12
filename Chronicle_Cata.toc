@@ -1,0 +1,9 @@
+## Title: Chronicle
+## Notes: Save your history
+##
+## Interface: 40402
+## SavedVariables: CHRONICLE_DB
+##
+## Version: 0.2.2
+## Author: Sergei Minaev
+Chronicle.lua

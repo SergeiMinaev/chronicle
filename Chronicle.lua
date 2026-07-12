@@ -37,11 +37,32 @@ PLAYER = nil
 MAX_GRAPH_HEIGHT = 500
 GRAPH_WIDTH = 610
 
-local IS_CLASSIC = false
 local version, build, rdate, tocversion = GetBuildInfo()
-if tocversion < 80000 then
-  IS_CLASSIC = true
+
+-- Per-client capabilities (Classic Era -> Cataclysm Classic).
+-- We feature-detect APIs instead of relying on a single "is classic" flag, so
+-- the same Chronicle.lua loads across expansions from a suffixed .toc.
+local function get_max_prof_skill(tv)
+  if tv < 20000 then return 300      -- Vanilla / Classic Era
+  elseif tv < 30000 then return 375  -- TBC
+  elseif tv < 40000 then return 450  -- WotLK
+  elseif tv < 50000 then return 525  -- Cataclysm
+  elseif tv < 60000 then return 600  -- Mists of Pandaria
+  else return 600 end                -- retail fallback
 end
+
+local CAPS = {
+  -- Retail exposes GetProfessions; Classic-line clients use skill lines.
+  professions = GetProfessions and "modern" or "skilllines",
+  -- Achievements exist from WotLK onward (and retail); absent on Vanilla/TBC.
+  achievements = GetTotalAchievementPoints ~= nil,
+  maxProfSkill = get_max_prof_skill(tocversion),
+  -- C_QuestLog namespace on modern/Classic clients, global on very old ones.
+  isQuestCompleted = (C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted)
+    or IsQuestFlaggedCompleted,
+}
+
+MAX_PROF_SKILL = CAPS.maxProfSkill
 
 SLASH_CHRONICLE1 = "/chronicle"
 SlashCmdList["CHRONICLE"] = function(msg)
@@ -92,6 +113,8 @@ frame:SetPoint("CENTER",UIParent)
 frame:SetScale(scale)
 frame:RegisterEvent("ADDON_LOADED")
 frame:RegisterEvent("TIME_PLAYED_MSG")
+frame:RegisterEvent("PLAYER_ENTERING_WORLD")
+frame:RegisterEvent("PLAYER_LEAVING_WORLD")
 frame:SetScript('OnEvent', function(self, event, ...) self[event](self, ...) end)
 frame:Hide()
 
@@ -194,6 +217,16 @@ ChatFrame_DisplayTimePlayed = function(...)
     return
   end
   return o(...)
+end
+
+-- Ask the server for /played. This used to run every 3s inside the main ticker,
+-- which spams the chat on modern clients (MoP+) where the message is printed
+-- through a path the hook above no longer intercepts. "Time played" is a slowly
+-- changing lifetime counter, so we only request it on login, on logout, and on a
+-- slow timer -- enough to keep the time-played chart accurate.
+function request_time_played()
+  requesting = true
+  RequestTimePlayed()
 end
 
 function saveLevelInfo()
@@ -362,8 +395,9 @@ function count_quests_completed()
   local i = 0
   local count = 0
   while i < MAX_QUESTS_NUMBER do
-    -- r = IsQuestFlaggedCompleted(i) <- not working in BC
-    r = C_QuestLog.IsQuestFlaggedCompleted(i)
+    -- CAPS.isQuestCompleted resolves to C_QuestLog.IsQuestFlaggedCompleted on
+    -- modern/Classic clients, or the global IsQuestFlaggedCompleted on old ones.
+    r = CAPS.isQuestCompleted(i)
     if r then
       count = count + 1
     end
@@ -379,16 +413,16 @@ C_Timer.NewTicker(3, function()
   DAY = date('%d', ts)
   
   handle_date_change()
-  requesting = true
-  RequestTimePlayed()
   handle_today_played()
   handle_today_hks()
   saveLevelInfo()
-  if IS_CLASSIC == false then
+  if CAPS.professions == "modern" then
     handle_prof_info()
-    handle_achievements()
   else
     handle_profs_classic()
+  end
+  if CAPS.achievements then
+    handle_achievements()
   end
   handle_quests()
   count_hk_total()
@@ -396,12 +430,25 @@ C_Timer.NewTicker(3, function()
   curDate.text:SetText(get_date().."\n"..get_time())
 end)
 
+-- Refresh the lifetime "time played" value occasionally during long sessions.
+C_Timer.NewTicker(60, request_time_played)
+
 function frame:TIME_PLAYED_MSG(timePlayed, timePlayedAtLevel)
   local player_level = UnitLevel("player")
   LATEST_TIME_PLAYED = timePlayed
   CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]["time_played"] = timePlayed
-  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]["time_played_at_level"] = timePlayedAtLevel 
+  CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]["time_played_at_level"] = timePlayedAtLevel
   CHRONICLE_DB[REALM][PLAYER]['data'][YEAR][MONTH][DAY]["level"] = player_level
+end
+
+-- Capture time played on login and on logout/zone changes so the chart stays
+-- accurate without polling every few seconds.
+function frame:PLAYER_ENTERING_WORLD()
+  request_time_played()
+end
+
+function frame:PLAYER_LEAVING_WORLD()
+  request_time_played()
 end
 
 function frame:ADDON_LOADED()
@@ -817,7 +864,6 @@ function draw_prof(prof_name_en)
       my_frame.used = nil
     end
     my_frame = create_frame()
-    local max_skill = 300
     local cur_skill = 0
     local prev_skill = 0
     x_pos = 0
@@ -854,7 +900,7 @@ function draw_prof(prof_name_en)
     line_width = get_line_width(start_ts, stop_ts)
     x_pos = 0
     local perc_use = nil
-    draw_grid_lines(my_frame, max_skill, "prof", start_ts, stop_ts)
+    draw_grid_lines(my_frame, MAX_PROF_SKILL, "prof", start_ts, stop_ts)
     -- dirty way to go through dates
     while start_ts <= stop_ts do
       local line = my_frame:CreateTexture()
@@ -884,7 +930,7 @@ function draw_prof(prof_name_en)
       else
         line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
       end
-      perc = cur_skill / max_skill * 100
+      perc = cur_skill / MAX_PROF_SKILL * 100
       line_h = MAX_GRAPH_HEIGHT / 100 * perc
       line:SetSize(line_width, line_h)
       line:SetPoint("BOTTOMLEFT", my_frame, x_pos, 10)
