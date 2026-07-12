@@ -670,7 +670,11 @@ function frame:PLAYER_LEAVING_WORLD()
   request_time_played()
 end
 
-function frame:ADDON_LOADED()
+function frame:ADDON_LOADED(addon)
+  -- ADDON_LOADED fires once per loaded addon; only initialise for ours, and
+  -- only once (otherwise the buttons created below stack up as duplicates).
+  if addon ~= "Chronicle" then return end
+  frame:UnregisterEvent("ADDON_LOADED")
   REALM = GetRealmName();
   PLAYER = UnitName("player");
   init_db()
@@ -955,7 +959,6 @@ function draw_prof(prof_name_en)
     return
   end
   local cur_skill = 0
-  local prev_skill = 0
   local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
   local stop_ts = time()
   local keep_going = true
@@ -985,7 +988,6 @@ function draw_prof(prof_name_en)
     local line = chart_texture()
     line:SetDrawLayer("ARTWORK")
     local l_year, l_month, l_day = ymd(t)
-    prev_skill = cur_skill
     local dday = prof_day_data(prof_name_en, l_year, l_month, l_day)
     if dday then
       for a, b in pairs(dday) do
@@ -994,11 +996,10 @@ function draw_prof(prof_name_en)
         end
       end
     end
-    if cur_skill ~= prev_skill then
-      line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
-    else
-      line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
-    end
+    -- Opaque = a day the character played (has a today_played record), matching
+    -- the other charts; the skill value itself is carried forward across gaps.
+    local played = day_value(l_year, l_month, l_day, 'today_played') ~= nil
+    line:SetColorTexture(0.8, 0.8, 0.8, played and 0.9 or 0.3)
     local perc = cur_skill / MAX_PROF_SKILL * 100
     local line_h = MAX_GRAPH_HEIGHT / 100 * perc
     line:SetSize(col_width, line_h)
