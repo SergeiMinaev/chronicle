@@ -76,7 +76,7 @@ MAX_PROF_SKILL = CAPS.maxProfSkill
 -- recursive functions can all reference each other regardless of definition
 -- order. `function foo()` then assigns to the local, not to a global.
 local frame
-local buttonQ, buttonTP, buttonFishing, buttonFirstAid, buttonGold, buttonCooking, buttonHKs
+local buttonQ, buttonTP, buttonLevels, buttonFishing, buttonFirstAid, buttonGold, buttonCooking, buttonHKs
 local frameTitle, chartTitle, curDate
 local current_draw  -- re-invokes the chart currently on screen (for zoom/redraw)
 local setupButton, request_time_played, saveLevelInfo
@@ -84,7 +84,7 @@ local handle_prof_info, handle_profs_classic, handle_quests, count_quests_comple
 local handle_money, handle_achievements, init_db, handle_date_change
 local init_today_played, init_today_hks, handle_today_played, handle_today_hks
 local count_hk_total
-local draw_time_played, draw_quests_done, draw_gold, draw_achievs, draw_hks, draw_prof
+local draw_time_played, draw_quests_done, draw_gold, draw_achievs, draw_hks, draw_prof, draw_levels
 local get_max_val, draw_grid_lines, get_date, get_time
 
 -- --- small helpers -------------------------------------------------------
@@ -187,6 +187,7 @@ frame.background = texture;
 -- start buttons
 buttonQ = CreateFrame("Button", nil, frame)
 buttonTP = CreateFrame("Button", nil, frame)
+buttonLevels = CreateFrame("Button", nil, frame)
 buttonFishing = CreateFrame("Button", nil, frame)
 buttonFirstAid = CreateFrame("Button", nil, frame)
 buttonGold = CreateFrame("Button", nil, frame)
@@ -629,6 +630,13 @@ function frame:ADDON_LOADED()
   end)
   setupButton(buttonTP)
   btn_vpos = btn_vpos - btn_vpos_offset
+  buttonLevels:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
+  buttonLevels:SetText("Levels")
+  buttonLevels:SetScript("OnClick", function()
+    draw_levels()
+  end)
+  setupButton(buttonLevels)
+  btn_vpos = btn_vpos - btn_vpos_offset
   buttonQ:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
   buttonQ:SetText("Quests")
   buttonQ:SetScript("OnClick", function()
@@ -809,6 +817,16 @@ function draw_time_played()
     valType = "time",
     requireTimePlayed = true,
     label = function(v) return math.floor(v / 3600 + 0.5).." hours played" end,
+    stopTs = function() return time() end,
+  })
+end
+
+function draw_levels()
+  current_draw = draw_levels
+  draw_chart('level', {
+    title = "Chronicle - Levels",
+    valType = "level",
+    label = function(v) return "Level "..v end,
     stopTs = function() return time() end,
   })
 end
