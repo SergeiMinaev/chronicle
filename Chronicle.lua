@@ -662,6 +662,18 @@ function frame:ADDON_LOADED()
   end)
   setupButton(buttonHKs)
 
+  -- Achievements exist only from WotLK onward, so the button appears only there.
+  if CAPS.achievements then
+    btn_vpos = btn_vpos - btn_vpos_offset
+    local buttonAchievs = CreateFrame("Button", nil, frame)
+    buttonAchievs:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
+    buttonAchievs:SetText("Achievements")
+    buttonAchievs:SetScript("OnClick", function()
+      draw_achievs()
+    end)
+    setupButton(buttonAchievs)
+  end
+
   btn_vpos = btn_vpos - btn_vpos_offset
 
   local closeButton = CreateFrame("Button", nil, frameTitle)
