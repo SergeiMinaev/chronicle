@@ -562,6 +562,59 @@ function count_quests_completed()
   return count
 end
 
+-- One-time reconstruction of the achievement-points timeline from each
+-- achievement's earned date, so the chart shows real history instead of only
+-- the days recorded since the addon started collecting. Points earned before
+-- the addon's start date (or without a date) fold into a baseline written on
+-- the start day; the rest are placed on their earned day as a running total.
+-- Returns true once it has run (caller sets the "done" flag); false if the
+-- achievement data isn't loaded yet, so the caller retries on a later tick.
+local function backfill_achievements()
+  if not (GetCategoryList and GetCategoryNumAchievements and GetAchievementInfo) then
+    return true  -- enumeration API absent: nothing to do, don't retry forever
+  end
+  local cats = GetCategoryList()
+  if not cats or #cats == 0 then
+    return false  -- achievement data not ready yet
+  end
+  local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
+  local baseline = 0   -- points earned before start_ts or with no date
+  local perDay = {}    -- [dayTimestamp] = points earned that day
+  for _, cat in ipairs(cats) do
+    local n = GetCategoryNumAchievements(cat) or 0
+    for i = 1, n do
+      local id, _, points, completed, month, day, year = GetAchievementInfo(cat, i)
+      if id and completed and points and points > 0 then
+        if year and year > 0 and month and month > 0 and day and day > 0 then
+          local fy = year < 100 and (2000 + year) or year
+          local ts = time({ year = fy, month = month, day = day, hour = 12 })
+          if ts < start_ts then
+            baseline = baseline + points
+          else
+            perDay[ts] = (perDay[ts] or 0) + points
+          end
+        else
+          baseline = baseline + points
+        end
+      end
+    end
+  end
+  -- Baseline on the start day, then a running total on each day something was
+  -- earned. Gaps between them are filled by the chart's carry-forward.
+  local sy, sm, sd = ymd(start_ts)
+  ensure_path(CHRONICLE_DB, REALM, PLAYER, 'data', sy, sm, sd)['achievs'] = baseline
+  local days = {}
+  for ts in pairs(perDay) do days[#days + 1] = ts end
+  table.sort(days)
+  local cumulative = baseline
+  for _, ts in ipairs(days) do
+    cumulative = cumulative + perDay[ts]
+    local y, m, d = ymd(ts)
+    ensure_path(CHRONICLE_DB, REALM, PLAYER, 'data', y, m, d)['achievs'] = cumulative
+  end
+  return true
+end
+
 -- Collect once every 10s. This was 3s, which was needlessly aggressive: none
 -- of these values change faster than a person can act, and today_played / the
 -- clock / the midnight rollover are computed from wall-clock time, not from the
@@ -583,6 +636,11 @@ C_Timer.NewTicker(10, function()
   end
   if CAPS.achievements then
     handle_achievements()
+    -- Backfill the historical timeline once, retrying until the data is ready.
+    if not CHRONICLE_DB[REALM][PLAYER]['achievs_backfilled']
+        and backfill_achievements() then
+      CHRONICLE_DB[REALM][PLAYER]['achievs_backfilled'] = true
+    end
   end
   handle_quests()
   count_hk_total()
@@ -804,13 +862,17 @@ local function draw_chart(field, opts)
   for di = 0, days - 1 do
     local line = chart_texture()
     line:SetDrawLayer("ARTWORK")
-    line:SetColorTexture(0.8, 0.8, 0.8, 0.3)
     local y, m, d = ymd(t)
     local tp = day_value(y, m, d, field)
     if tp then
-      perc_use = tp * height_mod
-      line:SetColorTexture(0.8, 0.8, 0.8, 0.9)
+      perc_use = tp * height_mod  -- carry the latest value forward across gaps
     end
+    -- Opaque = a day the character actually played (has a today_played record);
+    -- translucent = a no-play day, shown at the carried-forward height. This is
+    -- decoupled from the metric's own value, so e.g. the achievements chart still
+    -- marks played/idle days even though its value only changes on earn days.
+    local played = day_value(y, m, d, 'today_played') ~= nil
+    line:SetColorTexture(0.8, 0.8, 0.8, played and 0.9 or 0.3)
     if perc_use then
       line:SetSize(col_width, perc_use)
       line:SetPoint("BOTTOMLEFT", content, di * col_width, 10)
