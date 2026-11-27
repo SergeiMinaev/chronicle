@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: Chronicle
+## Notes: Save your history
+## SavedVariablesPerCharacter: CHRONICLE_DB
+## Version: 0.5.0
+## Author: Sergei Minaev
+## X-Chronicle-Client: Forever
+Chronicle.lua

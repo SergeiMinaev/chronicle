@@ -4,6 +4,10 @@
 -- addon namespace (and colliding with other addons).
 CHRONICLE_DB = {}
 
+local addonName = ...
+local IS_FOREVER = C_AddOns and C_AddOns.GetAddOnMetadata
+  and C_AddOns.GetAddOnMetadata(addonName, "X-Chronicle-Client") == "Forever"
+
 local SKILL_LINES = {
   [794] = "Archaeology",
   [171] = "Alchemy",
@@ -31,13 +35,14 @@ local SECONDARY_PROF = {
   Cooking = true, ["First Aid"] = true, Fishing = true, Archaeology = true,
 }
 local MAX_QUESTS_NUMBER = 70000
-local MAX_GRAPH_HEIGHT = 500
-local GRAPH_WIDTH = 610
--- Minimum number of day columns a chart always spans, so a brand-new install
--- shows a sensible timeline instead of one bar stretched across the whole width.
-local MIN_CHART_DAYS = 14
--- Below this per-day column width the chart stops shrinking and starts to scroll.
-local MIN_COL_WIDTH = 1
+local GRAPH_LEFT, AXIS_WIDTH = 170, 64
+local PANEL_WIDTH, MAX_GRAPH_HEIGHT = 670, 304
+local GRAPH_WIDTH = PANEL_WIDTH - AXIS_WIDTH - (IS_FOREVER and 10 or 0)
+local MAX_BAR_WIDTH = 28
+local SIDEBAR_INSET = 8
+local PANEL_TOP, PANEL_BOTTOM = 55, 20
+local SIDEBAR_LEFT = 14
+local PORTRAIT_FOOTER_HEIGHT = 58
 
 -- Mutable session state, re-initialised at 00:00 / on login.
 local LOGGED_HKS_ALL       -- all HKs counted at the start of the session
@@ -47,29 +52,12 @@ local LOGGED_PLAYED_TODAY
 local LOGGED_DAY           -- DAY at the start of the session
 local YEAR, MONTH, DAY
 local REALM, PLAYER
-local LATEST_TIME_PLAYED
-local MAX_PROF_SKILL
-
-local version, build, rdate, tocversion = GetBuildInfo()
-
--- Per-client capabilities (Classic Era -> Cataclysm Classic).
--- We feature-detect APIs instead of relying on a single "is classic" flag, so
--- the same Chronicle.lua loads across expansions from a suffixed .toc.
-local function get_max_prof_skill(tv)
-  if tv < 20000 then return 300      -- Vanilla / Classic Era
-  elseif tv < 30000 then return 375  -- TBC
-  elseif tv < 40000 then return 450  -- WotLK
-  elseif tv < 50000 then return 525  -- Cataclysm
-  elseif tv < 60000 then return 600  -- Mists of Pandaria
-  else return 600 end                -- retail fallback
-end
-
+-- Feature-detect the APIs shared by the different client branches.
 local CAPS = {
   -- Retail exposes GetProfessions; Classic-line clients use skill lines.
   professions = GetProfessions and "modern" or "skilllines",
-  -- Achievements exist from WotLK onward (and retail); absent on Vanilla/TBC.
-  achievements = GetTotalAchievementPoints ~= nil,
-  maxProfSkill = get_max_prof_skill(tocversion),
+  -- Forever exposes the function but has Legacy Challenges, not achievements.
+  achievements = not IS_FOREVER and GetTotalAchievementPoints ~= nil,
   -- C_QuestLog namespace on modern/Classic clients, global on very old ones.
   isQuestCompleted = (C_QuestLog and C_QuestLog.IsQuestFlaggedCompleted)
     or IsQuestFlaggedCompleted,
@@ -77,8 +65,6 @@ local CAPS = {
   -- present we count via #list instead of probing every id individually.
   getAllCompletedQuests = C_QuestLog and C_QuestLog.GetAllCompletedQuestIDs,
 }
-
-MAX_PROF_SKILL = CAPS.maxProfSkill
 
 -- Forward declarations: everything below is file-local. These are declared up
 -- front so closures (slash handler, timers, event handlers) and mutually
@@ -94,7 +80,7 @@ local handle_money, handle_achievements, init_db, handle_date_change
 local init_today_played, init_today_hks, handle_today_played, handle_today_hks
 local count_hk_total
 local draw_time_played, draw_quests_done, draw_gold, draw_achievs, draw_hks, draw_prof, draw_levels
-local get_max_val, draw_grid_lines, get_date, get_time
+local draw_grid_lines, get_date, get_time
 
 -- --- small helpers -------------------------------------------------------
 -- Split a timestamp into the year/month/day string keys used by the DB.
@@ -178,32 +164,32 @@ end
 
 SLASH_CHRONICLE1 = "/chronicle"
 SlashCmdList["CHRONICLE"] = function(msg)
+  if not PLAYER then return end
   frame:Show()
   draw_time_played()
 end
 
 local scale = 1
-local frameWidth = 720
-local frameHeight = 550
-frame = CreateFrame("Frame","ChronicleFrame",UIParent)
-local texture = frame:CreateTexture()
+local frameWidth = 856
+local frameHeight = IS_FOREVER and 474 or 466
+frame = CreateFrame("Frame", "ChronicleFrame", UIParent, IS_FOREVER and "PortraitFrameTemplate" or nil)
 frame:SetSize(frameWidth, frameHeight)
-frame:SetPoint("CENTER")
-texture:SetAllPoints()
-texture:SetColorTexture(0.1, 0.1, 0.1, 1)
-frame.background = texture;
-
--- start buttons
-buttonQ = CreateFrame("Button", nil, frame)
-buttonTP = CreateFrame("Button", nil, frame)
-buttonLevels = CreateFrame("Button", nil, frame)
-buttonGold = CreateFrame("Button", nil, frame)
-buttonHKs = CreateFrame("Button", nil, frame)
--- end buttons
+if IS_FOREVER then
+  frame:SetFrameStrata("DIALOG")
+  frame:SetTitle("Chronicle")
+  frame:SetPortraitToAsset("Interface\\Icons\\INV_Misc_Book_09")
+  frame.CloseButton:SetScript("OnClick", function() frame:Hide() end)
+else
+  local texture = frame:CreateTexture(nil, "BACKGROUND")
+  texture:SetAllPoints()
+  texture:SetColorTexture(0.125, 0.108, 0.091, 1)
+end
 
 frame:ClearAllPoints()
 frame:SetPoint("CENTER",UIParent)
 frame:SetScale(scale)
+frame:SetMovable(true)
+frame:SetClampedToScreen(true)
 frame:RegisterEvent("ADDON_LOADED")
 frame:RegisterEvent("TIME_PLAYED_MSG")
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -211,65 +197,167 @@ frame:RegisterEvent("PLAYER_LEAVING_WORLD")
 frame:SetScript('OnEvent', function(self, event, ...) self[event](self, ...) end)
 frame:Hide()
 
-frameTitle = CreateFrame("Frame", "ChronicleFrameTitle", frame)
-local titleTexture = frameTitle:CreateTexture()
-frameTitle:SetSize(frameWidth, 24)
-titleTexture:SetAllPoints()
-titleTexture:SetColorTexture(0.2, 0.2, 0.2, 1)
-frameTitle.background = titleTexture;
-frameTitle:ClearAllPoints()
-frameTitle:SetPoint("TOPLEFT",frame, "TOPLEFT", 0, 20)
-frameTitle:SetScale(scale)
-frameTitle:Show()
+if IS_FOREVER then
+  frameTitle = frame.TitleContainer
+else
+  frameTitle = CreateFrame("Frame", "ChronicleFrameTitle", frame)
+  local titleTexture = frameTitle:CreateTexture(nil, "BACKGROUND")
+  frameTitle:SetSize(frameWidth, 24)
+  titleTexture:SetAllPoints()
+  titleTexture:SetColorTexture(0.19, 0.15, 0.11, 1)
+  frameTitle:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0)
+  local title = frameTitle:CreateFontString(nil, "ARTWORK")
+  title:SetFont("Fonts\\ARIALN.ttf", 14, "OUTLINE")
+  title:SetPoint("LEFT", 12, 0)
+  title:SetTextColor(0.93, 0.83, 0.62)
+  title:SetText("Chronicle")
+end
 
-frameTitle.text = frameTitle:CreateFontString(nil, "ARTWORK")
-frameTitle.text:SetFont("Fonts\\ARIALN.ttf", 14, "OUTLINE")
-frameTitle.text:SetPoint("CENTER",0,0)
-frameTitle.text:SetText("Chronicle")
+local dragging
+local function stop_drag()
+  if not dragging then return end
+  dragging = false
+  frame:StopMovingOrSizing()
+  -- StartMoving marks the frame as user-placed; keep its position session-only.
+  frame:SetUserPlaced(false)
+end
+frameTitle:EnableMouse(true)
+frameTitle:RegisterForDrag("LeftButton")
+frameTitle:SetScript("OnDragStart", function()
+  frame:StartMoving()
+  dragging = true
+end)
+frameTitle:SetScript("OnDragStop", stop_drag)
+frame:HookScript("OnHide", stop_drag)
 
 chartTitle = CreateFrame("Frame", "ChronicleChartTitle", frame)
-titleTexture = chartTitle:CreateTexture()
-chartTitle:SetSize(GRAPH_WIDTH, 24)
-titleTexture:SetAllPoints()
-titleTexture:SetColorTexture(0.1, 0.1, 0.1, 1)
-chartTitle.background = titleTexture;
-chartTitle:ClearAllPoints()
-chartTitle:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, -5)
-chartTitle:SetScale(scale)
-chartTitle:Show()
+if IS_FOREVER then
+  chartTitle:SetSize(PANEL_WIDTH - 20, 28)
+  chartTitle:SetPoint("TOPLEFT", frame, "TOPLEFT", GRAPH_LEFT + 10, -PANEL_TOP - 6)
+  chartTitle:SetFrameLevel(frame:GetFrameLevel() + 3)
+else
+  local titleTexture = chartTitle:CreateTexture(nil, "BACKGROUND")
+  chartTitle:SetSize(AXIS_WIDTH + GRAPH_WIDTH, 28)
+  titleTexture:SetAllPoints()
+  titleTexture:SetColorTexture(0.125, 0.108, 0.091, 1)
+  chartTitle:SetPoint("TOPLEFT", frame, "TOPLEFT", GRAPH_LEFT, -27)
+end
 
 chartTitle.text = chartTitle:CreateFontString(nil, "ARTWORK")
 chartTitle.text:SetFont("Fonts\\ARIALN.ttf", 14, "OUTLINE")
-chartTitle.text:SetPoint("CENTER",0,0)
+chartTitle.text:SetPoint("RIGHT", -5, 0)
+chartTitle.text:SetTextColor(0.94, 0.8, 0.51)
+local sectionTitle = chartTitle:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+sectionTitle:SetPoint("LEFT", 6, 0)
 
-curDate = CreateFrame("Frame", "CurDate", frame)
-titleTexture = curDate:CreateTexture()
-curDate:SetSize(70, 30)
-titleTexture:SetAllPoints()
-titleTexture:SetColorTexture(0.1, 0.1, 0.1, 1)
-curDate.background = titleTexture;
-curDate:ClearAllPoints()
-curDate:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 5, 10)
-curDate:SetScale(scale)
-curDate:Show()
-curDate.text = curDate:CreateFontString(nil, "ARTWORK")
-curDate.text:SetFont("Fonts\\ARIALN.ttf", 14, "OUTLINE")
-curDate.text:SetPoint("CENTER",0,0)
+local sidebar = frame
+local refresh_character
+local footerDate
+local function refresh_footer_date()
+  footerDate:SetText(date("%d %b %Y"))
+end
+if IS_FOREVER then
+  sidebar = CreateFrame("Frame", nil, frame, "InsetFrameTemplate")
+  sidebar:SetPoint("TOPLEFT", frame, "TOPLEFT", SIDEBAR_LEFT, -PANEL_TOP)
+  sidebar:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", SIDEBAR_LEFT, PANEL_BOTTOM)
+  sidebar:SetWidth(GRAPH_LEFT - SIDEBAR_LEFT - 8)
+
+  footerDate = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+  footerDate:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", SIDEBAR_LEFT + 4, 6)
+
+  local card = CreateFrame("Frame", nil, sidebar)
+  card:SetPoint("BOTTOMLEFT", SIDEBAR_INSET, 10)
+  card:SetSize(132, 48)
+  local divider = card:CreateTexture(nil, "BORDER")
+  divider:SetPoint("TOPLEFT")
+  divider:SetSize(132, 1)
+  divider:SetColorTexture(0.78, 0.64, 0.42, 0.30)
+  local portrait = card:CreateTexture(nil, "ARTWORK")
+  portrait:SetPoint("BOTTOMLEFT")
+  portrait:SetSize(40, 40)
+  local function character_text(font, y)
+    local label = card:CreateFontString(nil, "ARTWORK", font)
+    label:SetPoint("TOPLEFT", 47, y)
+    label:SetWidth(85)
+    label:SetJustifyH("LEFT")
+    label:SetWordWrap(false)
+    return label
+  end
+  local name = character_text("GameFontNormal", -7)
+  local class = character_text("GameFontHighlightSmall", -22)
+  local level = character_text("GameFontHighlightSmall", -35)
+  refresh_character = function(newLevel)
+    local playerClass, classFile = UnitClass("player")
+    local playerLevel = newLevel or UnitLevel("player")
+    SetPortraitTexture(portrait, "player")
+    name:SetText(UnitName("player") or "")
+    class:SetText(playerClass or "")
+    level:SetText(playerLevel and playerLevel > 0 and (LEVEL or "Level").." "..playerLevel or "")
+    local color = RAID_CLASS_COLORS and RAID_CLASS_COLORS[classFile]
+    if color then class:SetTextColor(color.r, color.g, color.b) end
+  end
+  frame:RegisterUnitEvent("UNIT_PORTRAIT_UPDATE", "player")
+  frame:RegisterEvent("PLAYER_LEVEL_UP")
+  frame:HookScript("OnShow", function()
+    refresh_character()
+    refresh_footer_date()
+  end)
+else
+  local sidebarBg = frame:CreateTexture(nil, "BACKGROUND", nil, 1)
+  sidebarBg:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -24)
+  sidebarBg:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 0, 0)
+  sidebarBg:SetWidth(GRAPH_LEFT - 8)
+  sidebarBg:SetColorTexture(0.145, 0.125, 0.105, 1)
+
+  curDate = CreateFrame("Frame", "CurDate", frame)
+  curDate:SetSize(70, 30)
+  curDate:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", SIDEBAR_INSET, 10)
+  curDate.text = curDate:CreateFontString(nil, "ARTWORK")
+  curDate.text:SetFont("Fonts\\ARIALN.ttf", 14, "OUTLINE")
+  curDate.text:SetPoint("LEFT")
+  curDate.text:SetJustifyH("LEFT")
+end
+
+local function create_button(parent)
+  return CreateFrame("Button", nil, parent, IS_FOREVER and "UIPanelButtonTemplate" or nil)
+end
+
+buttonQ, buttonTP = create_button(sidebar), create_button(sidebar)
+buttonLevels, buttonGold, buttonHKs = create_button(sidebar), create_button(sidebar), create_button(sidebar)
 
 -- The chart lives in a horizontal ScrollFrame ("scroller"); the reusable
--- "content" frame is its scroll child. Days draw at an auto-fit column width
--- clamped to MIN_COL_WIDTH, so once there are more days than fit, content grows
--- wider than the viewport and the mouse wheel scrolls it. Object pools reuse
--- textures/fontstrings across redraws (frames/textures can't be destroyed in
--- WoW), so switching charts doesn't leak.
-local scroller, content, slider
-local zoom = 0      -- px/day for zoom: 0 = fit-all (default), nil = auto scroll view
+-- "content" frame is its scroll child. Fit shows the whole date range; zoom
+-- can grow the canvas wider than the viewport. All sections share the renderer
+-- and its texture/font pools, controls, and view state.
+local scroller, content, slider, chartPane, chartRange
+local plotTitle, referenceLabel, dailyButton, totalButton, rangeLabel, fitButton
+local chartView = { daily = false, zoom = 0 }
+local chartStartDay, settingScroll
 local cur_col_width -- last drawn px/day, so the +/- buttons can step from it
 local texPool, texUsed = {}, 0
 local fsPool, fsUsed = {}, 0
+local yLabels = {}
 -- Height reserved at the bottom of the chart area for the control bar.
 local CONTROL_H = 20
-local MAX_ZOOM = 24  -- max px per day (zoom-in cap)
+local MAX_ZOOM = 96  -- max px per day when zooming in
+local X_AXIS_H = 26
+local PLOT_TOP = X_AXIS_H + MAX_GRAPH_HEIGHT - 14
+local REFERENCE_H = 55
+local DAILY_BASE = X_AXIS_H + REFERENCE_H + 29
+local HISTORY_HEIGHT = frameHeight
+local sidebar_height = 0
+local activeButton
+local navByDraw = {}
+
+local function select_section(title, draw, button)
+  local selected = button or navByDraw[draw]
+  if activeButton ~= selected then
+    if activeButton then activeButton:UnlockHighlight() end
+    activeButton = selected
+    if activeButton then activeButton:LockHighlight() end
+  end
+  sectionTitle:SetText(title)
+end
 
 -- Acquire a pooled texture; reset geometry so an un-sized one stays invisible.
 local function chart_texture()
@@ -298,73 +386,142 @@ local function chart_fontstring()
   return fs
 end
 
--- Per-day column width in pixels. `zoom` (px/day) wins when set: it can go down
--- to "everything fits" (GRAPH_WIDTH/days) and up to MAX_ZOOM. When zoom is nil we
--- use the default auto-fit: fill the viewport, clamped to [MIN_COL_WIDTH .. one
--- that fills a MIN_CHART_DAYS window], so long histories start out scrollable.
 local function chart_col_width(days)
-  local fit = GRAPH_WIDTH / days
-  local w
-  if zoom then
-    w = zoom
-    if w < fit then w = fit end
-    if w > MAX_ZOOM then w = MAX_ZOOM end
-  else
-    w = fit
-    local maxw = GRAPH_WIDTH / MIN_CHART_DAYS
-    if w > maxw then w = maxw end
-    if w < MIN_COL_WIDTH then w = MIN_COL_WIDTH end
+  cur_col_width = math.max(GRAPH_WIDTH / days, chartView.zoom)
+  return cur_col_width
+end
+
+local summary = CreateFrame("Frame", nil, frame, IS_FOREVER and "InsetFrameTemplate" or nil)
+if IS_FOREVER then
+  summary:SetPoint("TOPLEFT", frame, "TOPLEFT", GRAPH_LEFT, -PANEL_TOP)
+  summary:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", GRAPH_LEFT + PANEL_WIDTH - frameWidth, PANEL_BOTTOM)
+else
+  summary:SetPoint("TOPLEFT", chartTitle, "BOTTOMLEFT", 0, -12)
+  summary:SetSize(PANEL_WIDTH, 150)
+end
+summary:Hide()
+local summaryFields = {}
+for i = 1, 2 do
+  local cell = CreateFrame("Frame", nil, summary)
+  cell:SetPoint("TOPLEFT", (i - 1) * PANEL_WIDTH / 2 + (IS_FOREVER and 4 or 0), IS_FOREVER and -45 or 0)
+  cell:SetSize(PANEL_WIDTH / 2, 68)
+  if not IS_FOREVER then
+    local bg = cell:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    bg:SetColorTexture(0.18, 0.145, 0.11, 1)
+    local divider = cell:CreateTexture(nil, "ARTWORK")
+    divider:SetPoint("TOPRIGHT")
+    divider:SetPoint("BOTTOMRIGHT")
+    divider:SetWidth(1)
+    divider:SetColorTexture(0.36, 0.29, 0.21, 1)
   end
-  cur_col_width = w
-  return w
+  cell.value = cell:CreateFontString(nil, "ARTWORK", "GameFontNormalHuge")
+  cell.value:SetPoint("TOPLEFT", 12, -9)
+  cell.label = cell:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+  cell.label:SetPoint("TOPLEFT", cell.value, "BOTTOMLEFT", 0, -5)
+  summaryFields[i] = cell
+end
+local summaryNote = summary:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+summaryNote:SetPoint("TOPLEFT", IS_FOREVER and 16 or 4, IS_FOREVER and -125 or -84)
+summaryNote:SetJustifyH("LEFT")
+
+local function show_summary(label, value, label2, value2, note)
+  if chartPane then chartPane:Hide() end
+  if curDate then curDate:Hide() end
+  chartTitle.text:SetText(IS_FOREVER and "" or date("%d %b %Y"))
+  frame:SetHeight(math.max(IS_FOREVER and 337 or 280, sidebar_height))
+  summaryFields[1].label:SetText(label)
+  summaryFields[1].value:SetText(value)
+  summaryFields[2]:SetShown(label2 ~= nil)
+  summaryFields[2].label:SetText(label2 or "")
+  summaryFields[2].value:SetText(value2 or "")
+  summaryNote:SetText(note)
+  summary:Show()
 end
 
 -- Create the scroll frame + content child once, then rewind pools for a draw.
-local function prepare_content()
+local function prepare_content(showDaily)
+  summary:Hide()
+  if curDate then curDate:Show() end
+  frame:SetHeight(math.max(HISTORY_HEIGHT, sidebar_height))
   if not scroller then
-    local view_h = frameHeight - 10 - CONTROL_H
-    scroller = CreateFrame("ScrollFrame", nil, frame)
+    local view_h = MAX_GRAPH_HEIGHT + X_AXIS_H + 8
+    chartPane = CreateFrame("Frame", nil, frame, IS_FOREVER and "InsetFrameTemplate" or nil)
+    if IS_FOREVER then
+      chartPane:SetPoint("TOPLEFT", frame, "TOPLEFT", GRAPH_LEFT, -PANEL_TOP)
+      chartPane:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", GRAPH_LEFT + PANEL_WIDTH - frameWidth, PANEL_BOTTOM)
+    else
+      chartPane:SetPoint("TOPLEFT", chartTitle, "BOTTOMLEFT", 0, -8)
+      chartPane:SetSize(PANEL_WIDTH, view_h + CONTROL_H)
+      local bg = chartPane:CreateTexture(nil, "BACKGROUND")
+      bg:SetPoint("TOPLEFT")
+      bg:SetSize(PANEL_WIDTH, view_h)
+      bg:SetColorTexture(0.095, 0.082, 0.071, 1)
+    end
+    scroller = CreateFrame("ScrollFrame", nil, chartPane)
     scroller:SetSize(GRAPH_WIDTH, view_h)
-    scroller:SetPoint("TOPLEFT", frame, "TOPLEFT", 110, -5)
+    scroller:SetPoint("TOPLEFT", AXIS_WIDTH, IS_FOREVER and -38 or 0)
+
+    local plotBackdrop = chartPane:CreateTexture(nil, "BACKGROUND", nil, 1)
+    plotBackdrop:SetAllPoints(scroller)
+    plotBackdrop:SetColorTexture(0.080, 0.072, 0.063, 0.96)
+    local axis = chartPane:CreateTexture(nil, "ARTWORK")
+    axis:SetPoint("BOTTOMRIGHT", scroller, "BOTTOMLEFT", 0, X_AXIS_H)
+    axis:SetSize(1, PLOT_TOP - X_AXIS_H)
+    axis:SetColorTexture(0.36, 0.29, 0.21, 0.9)
+
+    plotTitle = chartPane:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    plotTitle:SetPoint("BOTTOMLEFT", scroller, "BOTTOMLEFT", 4, PLOT_TOP + 3)
+    rangeLabel = chartPane:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    rangeLabel:SetPoint("BOTTOMRIGHT", scroller, "BOTTOMRIGHT", -4, PLOT_TOP + 3)
+    referenceLabel = chartPane:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    referenceLabel:SetPoint("BOTTOMLEFT", scroller, "BOTTOMLEFT", 4, X_AXIS_H + REFERENCE_H + 6)
+    referenceLabel:SetText("Recorded values")
 
     content = CreateFrame("Frame", nil, scroller)
     content:SetSize(GRAPH_WIDTH, view_h)
     scroller:SetScrollChild(content)
 
-    -- status / count text, pinned to the viewport (does not scroll away)
-    scroller.text = scroller:CreateFontString(nil, "ARTWORK")
-    scroller.text:SetFont("Fonts\\ARIALN.ttf", 13)
-    scroller.text:SetPoint("CENTER", 0, 0)
-
-    -- Bottom control bar: zoom cluster on the left, scrollbar filling the rest.
+    -- Bottom control bar: zoom cluster on the right, range or scrollbar at left.
+    chartRange = chartPane:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    chartRange:SetPoint("TOPLEFT", scroller, "BOTTOMLEFT", 0, -5)
+    local controls_x = GRAPH_WIDTH - 82
     local function redraw() if current_draw then current_draw() end end
     local function ctl_button(text, x, w, onclick)
-      local b = CreateFrame("Button", nil, frame)
+      local b = create_button(chartPane)
       b:SetPoint("TOPLEFT", scroller, "BOTTOMLEFT", x, -2)
       b:SetText(text)
       b:SetScript("OnClick", onclick)
-      setupButton(b)
+      if not IS_FOREVER then setupButton(b) end
       b:SetSize(w, CONTROL_H - 4)
       return b
     end
-    ctl_button("Fit", 0, 34, function()   -- zoom out until everything fits
-      zoom = 0
+    local function set_zoom(value)
+      chartView.zoom = value
+      if value == 0 then chartView.rightDay = nil end
       redraw()
+    end
+    local function set_mode(daily)
+      if chartView.daily == daily then return end
+      chartView.daily = daily
+      redraw()
+    end
+    dailyButton = ctl_button("Daily", controls_x - 119, 52, function() set_mode(true) end)
+    totalButton = ctl_button("Total", controls_x - 63, 52, function() set_mode(false) end)
+    fitButton = ctl_button("Fit", controls_x, 34, function()
+      set_zoom(0)
     end)
-    ctl_button("-", 37, 22, function()     -- zoom out one step
-      zoom = cur_col_width / 1.5
-      redraw()
+    ctl_button("-", controls_x + 37, 22, function()
+      set_zoom(cur_col_width / 1.5)
     end)
-    ctl_button("+", 60, 22, function()     -- zoom in one step
-      zoom = math.min(MAX_ZOOM, cur_col_width * 1.5)
-      redraw()
+    ctl_button("+", controls_x + 60, 22, function()
+      set_zoom(math.min(MAX_ZOOM, cur_col_width * 1.5))
     end)
 
-    -- horizontal scrollbar; fills the bar to the right of the zoom cluster.
-    slider = CreateFrame("Slider", nil, frame)
+    slider = CreateFrame("Slider", nil, chartPane)
     slider:SetOrientation("HORIZONTAL")
-    slider:SetPoint("TOPLEFT", scroller, "BOTTOMLEFT", 88, -2)
-    slider:SetPoint("TOPRIGHT", scroller, "BOTTOMRIGHT", 0, -2)
+    slider:SetPoint("TOPLEFT", scroller, "BOTTOMLEFT", 0, -2)
+    slider:SetPoint("TOPRIGHT", scroller, "BOTTOMRIGHT", -207, -2)
     slider:SetHeight(CONTROL_H - 6)
     local track = slider:CreateTexture(nil, "BACKGROUND")
     track:SetAllPoints()
@@ -376,6 +533,9 @@ local function prepare_content()
     slider:SetValueStep(1)
     slider:SetScript("OnValueChanged", function(_, value)
       scroller:SetHorizontalScroll(value)
+      if not settingScroll then
+        chartView.rightDay = chartStartDay + (value + GRAPH_WIDTH) / cur_col_width
+      end
     end)
     slider:Hide()
 
@@ -398,9 +558,9 @@ local function prepare_content()
         if self._hoverIdx then GameTooltip:Hide(); self._hoverIdx = nil end
         return
       end
-      local left = content:GetLeft()
+      local left = self:GetLeft()
       if not left then return end
-      local mx = GetCursorPosition() / self:GetEffectiveScale()
+      local mx = GetCursorPosition() / self:GetEffectiveScale() + self:GetHorizontalScroll()
       local idx = math.floor((mx - left) / cw) + 1
       local text = cols[idx]
       if not text then
@@ -415,35 +575,94 @@ local function prepare_content()
       end
     end)
   end
+  plotTitle:SetText(showDaily and "Daily change" or "Recorded values")
+  referenceLabel:SetShown(showDaily)
+  if showDaily then
+    dailyButton:LockHighlight()
+    totalButton:UnlockHighlight()
+  else
+    dailyButton:UnlockHighlight()
+    totalButton:LockHighlight()
+  end
   for i = 1, texUsed do texPool[i]:Hide() end
   for i = 1, fsUsed do fsPool[i]:Hide() end
+  for _, label in ipairs(yLabels) do label:Hide() end
   texUsed, fsUsed = 0, 0
-  scroller.text:SetText("")
+  if scroller._hoverIdx then GameTooltip:Hide() end
   scroller._hoverIdx = nil
   content.cols = {}       -- per-column tooltip text, filled during the draw
   content.colWidth = nil  -- pixel width of one day column, for x -> column math
-  scroller:Show()
+  chartPane:Show()
   return content
 end
 
--- Point the scrollbar at a freshly drawn canvas and jump to the most recent
--- (right) edge. Hides the bar when everything fits in the viewport.
+-- Keep the rightmost visible date when switching views or sections.
 local function apply_scroll(content_width)
   local range = math.max(0, content_width - GRAPH_WIDTH)
+  if range < 0.01 then range = 0 end
+  local target = range
+  if chartView.rightDay then
+    target = math.max(0, math.min(range, (chartView.rightDay - chartStartDay) * cur_col_width - GRAPH_WIDTH))
+  end
+  settingScroll = true
   slider:SetMinMaxValues(0, range)
-  slider:SetValue(range)
-  scroller:SetHorizontalScroll(range)
-  if range > 0 then slider:Show() else slider:Hide() end
+  slider:SetValue(target)
+  scroller:SetHorizontalScroll(target)
+  settingScroll = false
+  if range == 0 then fitButton:LockHighlight() else fitButton:UnlockHighlight() end
+  if range > 0 then
+    slider:Show()
+    chartRange:Hide()
+  else
+    slider:Hide()
+    chartRange:Show()
+  end
+end
+
+local function format_duration(seconds)
+  if seconds == nil then return "—" end
+  local minutes = math.floor(seconds / 60)
+  if minutes < 60 then return minutes.." min" end
+  local hours = math.floor(minutes / 60)
+  if minutes % 60 == 0 then return hours.." h" end
+  return hours.." h "..(minutes % 60).." min"
 end
 
 -- Format a single data value for a tooltip line, matching the chart's units.
 local function format_value(v, valType)
   if valType == "time" then
-    return math.floor(v / 3600 + 0.5).." h"
+    return format_duration(v)
   elseif valType == "gold" then
-    return math.floor(v / 10000 + 0.5).." g"
+    return string.format("%.2f", v / 10000):gsub("%.?0+$", "").." g"
   else
     return tostring(math.floor(v + 0.5))
+  end
+end
+
+local function format_change(value, kind, showPlus)
+  local amount = math.abs(value)
+  local text
+  if kind == "time" and amount > 0 and amount < 60 then
+    text = amount.." s"
+  elseif kind == "gold" then
+    text = string.format("%.4f", amount / 10000):gsub("%.?0+$", "").." g"
+  else
+    text = format_value(amount, kind)
+  end
+  local sign = value < 0 and "-" or (showPlus and value > 0 and "+" or "")
+  return sign..text
+end
+
+local function setup_navigation(btn, label, draw, y)
+  btn:SetPoint("TOPLEFT", sidebar, "TOPLEFT", SIDEBAR_INSET, y)
+  btn:SetText(label)
+  btn:SetScript("OnClick", draw)
+  if IS_FOREVER then
+    btn:SetSize(132, 24)
+  else
+    setupButton(btn)
+    btn:SetWidth(GRAPH_LEFT - 24)
+    btn:GetHighlightTexture():SetBlendMode("ADD")
   end
 end
 
@@ -470,15 +689,27 @@ function setupButton(btn)
   btn:SetPushedTexture(ptex)
 end
 
--- prevent show 'time played' msg in chat when it requested by addon
 local requesting
-local o = ChatFrame_DisplayTimePlayed
-ChatFrame_DisplayTimePlayed = function(...)
-  if requesting then
-    requesting = false
-    return
+local foreverPlayedDeadline
+if IS_FOREVER then
+  -- Every chat frame can display the same response. Keep the marker until
+  -- dispatch of TIME_PLAYED_MSG has finished, regardless of handler order.
+  local display = ChatFrameUtil and ChatFrameUtil.DisplayTimePlayed
+  if display then
+    ChatFrameUtil.DisplayTimePlayed = function(...)
+      if foreverPlayedDeadline and GetTime() < foreverPlayedDeadline then return end
+      return display(...)
+    end
   end
-  return o(...)
+else
+  local display = ChatFrame_DisplayTimePlayed
+  ChatFrame_DisplayTimePlayed = function(...)
+    if requesting then
+      requesting = false
+      return
+    end
+    if display then return display(...) end
+  end
 end
 
 -- Ask the server for /played. This used to run every 3s inside the main ticker,
@@ -487,7 +718,14 @@ end
 -- changing lifetime counter, so we only request it on login, on logout, and on a
 -- slow timer -- enough to keep the time-played chart accurate.
 function request_time_played()
-  requesting = true
+  if IS_FOREVER then
+    if not PLAYER or not IsLoggedIn() then return end
+    local now = GetTime()
+    if foreverPlayedDeadline and now < foreverPlayedDeadline then return end
+    foreverPlayedDeadline = now + 10
+  else
+    requesting = true
+  end
   RequestTimePlayed()
 end
 
@@ -505,8 +743,8 @@ function saveLevelInfo()
 end
 
 function handle_prof_info()
-  local prof1, prof2, archaeology, fishing, cooking, firstAid = GetProfessions()
-  for _, prof_id in pairs({prof1, prof2, archaeology, fishing, cooking, firstAid}) do
+  -- Forever puts First Aid in a different slot; use the IDs, not slot names.
+  for _, prof_id in pairs({GetProfessions()}) do
     if prof_id then
       local _, _, skillLvl, _, _, _, skillLine = GetProfessionInfo(prof_id)
       save_prof(SKILL_LINES[skillLine], skillLvl)
@@ -619,6 +857,7 @@ end
 -- clock / the midnight rollover are computed from wall-clock time, not from the
 -- tick count, so a longer interval doesn't affect their accuracy.
 C_Timer.NewTicker(10, function()
+  if not PLAYER then return end
   local ts = time()
   YEAR = date('%Y', ts)
   MONTH = date('%m', ts)
@@ -644,19 +883,30 @@ C_Timer.NewTicker(10, function()
   handle_quests()
   count_hk_total()
   handle_money()
-  curDate.text:SetText(get_date().."\n"..get_time())
+  if curDate then curDate.text:SetText(get_date().."\n"..get_time()) end
+  if footerDate and frame:IsShown() then refresh_footer_date() end
+  if frame:IsShown() and summary:IsShown() and current_draw then current_draw() end
 end)
 
 -- Refresh the lifetime "time played" value occasionally during long sessions.
 C_Timer.NewTicker(60, request_time_played)
 
 function frame:TIME_PLAYED_MSG(timePlayed, timePlayedAtLevel)
+  if foreverPlayedDeadline then
+    local deadline = foreverPlayedDeadline
+    C_Timer.After(0, function()
+      if foreverPlayedDeadline == deadline then foreverPlayedDeadline = nil end
+    end)
+  end
+  if not PLAYER then return end
   local player_level = UnitLevel("player")
-  LATEST_TIME_PLAYED = timePlayed
   local t = today_data()
   t["time_played"] = timePlayed
   t["time_played_at_level"] = timePlayedAtLevel
   t["level"] = player_level
+  if frame:IsShown() and current_draw == draw_time_played and summary:IsShown() then
+    draw_time_played()
+  end
 end
 
 -- Capture time played on login and on logout/zone changes so the chart stays
@@ -666,85 +916,69 @@ function frame:PLAYER_ENTERING_WORLD()
 end
 
 function frame:PLAYER_LEAVING_WORLD()
-  request_time_played()
+  if not IS_FOREVER then request_time_played() end
+end
+
+function frame:UNIT_PORTRAIT_UPDATE()
+  if refresh_character and self:IsShown() then refresh_character() end
+end
+
+function frame:PLAYER_LEVEL_UP(level)
+  if refresh_character and self:IsShown() then refresh_character(level) end
 end
 
 function frame:ADDON_LOADED(addon)
   -- ADDON_LOADED fires once per loaded addon; only initialise for ours, and
   -- only once (otherwise the buttons created below stack up as duplicates).
-  if addon ~= "Chronicle" then return end
+  if addon ~= addonName then return end
   frame:UnregisterEvent("ADDON_LOADED")
-  REALM = GetRealmName();
-  PLAYER = UnitName("player");
+  if IS_FOREVER and not IsLoggedIn() then
+    frame:RegisterEvent("PLAYER_LOGIN")
+    return
+  end
+  self:InitializeCharacter()
+end
+
+function frame:PLAYER_LOGIN()
+  self:UnregisterEvent("PLAYER_LOGIN")
+  self:InitializeCharacter()
+end
+
+function frame:InitializeCharacter()
+  -- The Forever TOC makes this database character-local. Keep the existing
+  -- layout inside it without depending on the realm API or the character name.
+  REALM = IS_FOREVER and "Forever" or GetRealmName()
+  PLAYER = IS_FOREVER and "Character" or UnitName("player")
   init_db()
   init_today_hks()
   if not CHRONICLE_DB[REALM][PLAYER]['start_ts'] then
     CHRONICLE_DB[REALM][PLAYER]['start_ts'] = time()
   end
-  -- start buttons
-  local btn_vpos = -5
-  local btn_vpos_offset = 25
-  buttonTP:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-  buttonTP:SetText("Time played")
-  buttonTP:SetScript("OnClick", function()
-    draw_time_played()
-  end)
-  setupButton(buttonTP)
-  btn_vpos = btn_vpos - btn_vpos_offset
-  buttonLevels:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-  buttonLevels:SetText("Levels")
-  buttonLevels:SetScript("OnClick", function()
-    draw_levels()
-  end)
-  setupButton(buttonLevels)
-  btn_vpos = btn_vpos - btn_vpos_offset
-  buttonQ:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-  buttonQ:SetText("Quests")
-  buttonQ:SetScript("OnClick", function()
-    local cnt = count_quests_completed()
-    prepare_content()
-    scroller.text:SetText("Total quests completed: "..cnt)
-    draw_quests_done()
-  end)
-  setupButton(buttonQ)
-  btn_vpos = btn_vpos - btn_vpos_offset
-  buttonGold:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-  buttonGold:SetText("Gold")
-  buttonGold:SetScript("OnClick", function()
-    draw_gold()
-  end)
-  setupButton(buttonGold)
-
-  btn_vpos = btn_vpos - btn_vpos_offset
-  buttonHKs:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-  buttonHKs:SetText("HKs")
-  buttonHKs:SetScript("OnClick", function()
-    draw_hks()
-  end)
-  setupButton(buttonHKs)
-
-  -- Achievements exist only from WotLK onward, so the button appears only there.
-  if CAPS.achievements then
+  local btn_vpos = IS_FOREVER and -12 or -40
+  local btn_vpos_offset = 28
+  local function add_nav(btn, label, draw)
+    setup_navigation(btn, label, draw, btn_vpos)
+    navByDraw[draw] = btn
     btn_vpos = btn_vpos - btn_vpos_offset
-    local buttonAchievs = CreateFrame("Button", nil, frame)
-    buttonAchievs:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-    buttonAchievs:SetText("Achievements")
-    buttonAchievs:SetScript("OnClick", function()
-      draw_achievs()
-    end)
-    setupButton(buttonAchievs)
+  end
+  add_nav(buttonTP, "Time played", draw_time_played)
+  add_nav(buttonLevels, "Levels", draw_levels)
+  add_nav(buttonQ, "Quests", draw_quests_done)
+  add_nav(buttonGold, "Gold", draw_gold)
+  add_nav(buttonHKs, "Honorable kills", draw_hks)
+
+  if CAPS.achievements then
+    local buttonAchievs = create_button(sidebar)
+    add_nav(buttonAchievs, "Achievements", draw_achievs)
   end
 
-  btn_vpos = btn_vpos - btn_vpos_offset
-
-  local closeButton = CreateFrame("Button", nil, frameTitle)
-  closeButton:SetPoint("TOPRIGHT", frameTitle, -2, 0)
-  closeButton:SetText("x")
-  closeButton:SetScript("OnClick", function()
-    frame:Hide()
-  end)
-  setupButton(closeButton)
-  closeButton:SetWidth(25)
+  if not IS_FOREVER then
+    local closeButton = CreateFrame("Button", nil, frameTitle, "UIPanelCloseButton")
+    closeButton:ClearAllPoints()
+    closeButton:SetPoint("RIGHT", frameTitle, "RIGHT", -4, 0)
+    closeButton:SetSize(24, 24)
+    closeButton:SetScript("OnClick", function() frame:Hide() end)
+  end
 
   -- A button per real profession recorded for this character: primary ones
   -- first, then a gap, then the secondary ones. Non-professions (Riding, class
@@ -761,12 +995,9 @@ function frame:ADDON_LOADED(addon)
     table.sort(secondary)
     local function add_prof_buttons(list)
       for _, prof_name in ipairs(list) do
+        local b = create_button(sidebar)
+        setup_navigation(b, prof_name, function() draw_prof(prof_name, b) end, btn_vpos)
         btn_vpos = btn_vpos - btn_vpos_offset
-        local b = CreateFrame("Button", nil, frame)
-        b:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, btn_vpos)
-        b:SetText(prof_name)
-        b:SetScript("OnClick", function() draw_prof(prof_name) end)
-        setupButton(b)
       end
     end
     add_prof_buttons(primary)
@@ -775,7 +1006,7 @@ function frame:ADDON_LOADED(addon)
     end
     add_prof_buttons(secondary)
   end
-  -- end buttons
+  sidebar_height = -btn_vpos + (IS_FOREVER and PANEL_TOP + PORTRAIT_FOOTER_HEIGHT + PANEL_BOTTOM or 40)
 end
 
 function handle_money()
@@ -835,231 +1066,239 @@ function count_hk_total()
   today_data()['hk_total'] = honorableKills
 end
 
--- Generic day-series bar chart for a numeric field in the daily data table.
--- opts fields:
---   title             -- window title
---   valType           -- grid-label mode passed to draw_grid_lines
---   label(maxVal)     -- returns the chart-title string
---   requireTimePlayed -- if true, show "not ready" until /played has arrived
-local function draw_chart(field, opts)
-  frameTitle.text:SetText(opts.title)
-  local MAX_VAL = get_max_val(field)
-  chartTitle.text:SetText(opts.label(MAX_VAL))
-  local height_mod = MAX_GRAPH_HEIGHT / MAX_VAL
-  prepare_content()
-  if opts.requireTimePlayed and not LATEST_TIME_PLAYED then
-    scroller.text:SetText("Data is not ready yet. Please wait couple of seconds and try again")
-    return
+local function day_noon(ts)
+  local d = date("*t", ts)
+  return time({ year = d.year, month = d.month, day = d.day, hour = 12 })
+end
+
+local function plot_series(read)
+  local start = day_noon(CHRONICLE_DB[REALM][PLAYER].start_ts)
+  local today = day_noon(time())
+  local count = math.max(1, math.floor((today - start) / 86400 + 0.5) + 1)
+  local values, first, last, latest, maxValue, records = {}, nil, nil, nil, 0, 0
+  for i = 1, count do
+    local ts = start + (i - 1) * 86400
+    local y, m, d = ymd(ts)
+    local value = read(y, m, d)
+    if value ~= nil then
+      first = first or i
+      last, latest = i, value
+      records = records + 1
+      maxValue = math.max(maxValue, value)
+    end
+    values[i] = { ts = ts, value = value, played = day_value(y, m, d, "today_played") ~= nil }
   end
-  local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  -- Data spans start..today only (never the future). The axis is padded to at
-  -- least MIN_CHART_DAYS wide so a short history isn't one giant bar, but the
-  -- padding columns stay empty -- no bars are drawn past today.
-  local data_days = math.floor((time() - start_ts) / 86400) + 1
-  local axis_days = math.max(data_days, MIN_CHART_DAYS)
-  local col_width = chart_col_width(axis_days)
-  local content_width = math.max(axis_days * col_width, GRAPH_WIDTH)
+  return values, first, last, latest, maxValue, records
+end
+
+local function scale_step(maxValue, kind, showDaily)
+  local unit = kind == "gold" and not showDaily and 10000 or 1
+  if kind == "time" then
+    for _, step in ipairs({1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400}) do
+      if (showDaily or step >= 60) and maxValue <= 5 * step then return step end
+    end
+    unit = 3600
+  end
+  local wanted = math.max(1, maxValue / (5 * unit))
+  local power = 10 ^ math.floor(math.log(wanted) / math.log(10))
+  for _, factor in ipairs({1, 2, 5, 10}) do
+    if power * factor >= wanted then return power * factor * unit end
+  end
+  return power * 10 * unit
+end
+
+local function daily_changes(values, first, last)
+  local changes = {}
+  local previous = values[first].value
+  local minimum, maximum = 0, 0
+  -- The first snapshot is the baseline. Apply the same carry-forward as Total
+  -- and compare adjacent points without writing to the saved history.
+  for i = first + 1, last do
+    local total = values[i].value or previous
+    local change = total - previous
+    changes[i] = change
+    minimum, maximum = math.min(minimum, change), math.max(maximum, change)
+    previous = total
+  end
+  return changes, minimum, maximum
+end
+
+local function draw_bar(x, right, base, height, active)
+  local bar = chart_texture()
+  bar:SetDrawLayer("ARTWORK")
+  bar:SetColorTexture(0.81, 0.58, 0.28, active and 0.86 or 0.33)
+  bar:SetPoint("BOTTOMLEFT", content, "BOTTOMLEFT", x, base)
+  bar:SetPoint("BOTTOMRIGHT", content, "BOTTOMLEFT", right, base)
+  bar:SetHeight(height)
+end
+
+local function draw_reference_segment(x, right, y, previousY)
+  local line = chart_texture()
+  line:SetDrawLayer("ARTWORK")
+  line:SetColorTexture(0.86, 0.72, 0.51, 0.78)
+  line:SetPoint("BOTTOMLEFT", content, "BOTTOMLEFT", x, y)
+  line:SetPoint("BOTTOMRIGHT", content, "BOTTOMLEFT", right, y)
+  line:SetHeight(1.5)
+  if previousY and previousY ~= y then
+    local rise = chart_texture()
+    rise:SetDrawLayer("ARTWORK")
+    rise:SetColorTexture(0.86, 0.72, 0.51, 0.78)
+    rise:SetPoint("BOTTOMLEFT", content, x, math.min(y, previousY))
+    rise:SetSize(math.min(1.5, right - x), math.abs(y - previousY))
+  end
+end
+
+local function plot_chart(values, first, last, maxValue, kind, valueLabel)
+  local days = last - first + 1
+  local showDaily = chartView.daily
+  local changes, minimum, maximum = daily_changes(values, first, last)
+  local step = scale_step(showDaily and math.max(math.abs(minimum), maximum) or maxValue, kind, showDaily)
+  local minTick = showDaily and math.floor(minimum / step) or 0
+  local maxTick = math.max(minTick + 2, math.ceil((showDaily and maximum or maxValue) / step))
+  local base = showDaily and DAILY_BASE or X_AXIS_H
+  local perUnit = (PLOT_TOP - base) / (step * (maxTick - minTick))
+  local zero = base - minTick * step * perUnit
+  local col_width = chart_col_width(days)
+  local barInset = math.max(0, (col_width - MAX_BAR_WIDTH) / 2)
+  local content_width = math.max(days * col_width, GRAPH_WIDTH)
+  chartStartDay = math.floor(values[first].ts / 86400)
+  prepare_content(showDaily)
+  rangeLabel:SetText(("%d of %d days"):format(math.floor(GRAPH_WIDTH / col_width + 0.5), days))
+  chartRange:SetText(date("%d %b", values[first].ts).." – "..date("%d %b", values[last].ts))
   content:SetWidth(content_width)
   content.colWidth = col_width
-  draw_grid_lines(MAX_VAL, opts.valType, start_ts, axis_days, col_width, content_width)
-  local perc_use = nil
-  local t = start_ts
-  for di = 0, data_days - 1 do
-    local line = chart_texture()
-    line:SetDrawLayer("ARTWORK")
-    local y, m, d = ymd(t)
-    local tp = day_value(y, m, d, field)
-    if tp then
-      perc_use = tp * height_mod  -- carry the latest value forward across gaps
+  draw_grid_lines(values, first, days, col_width, content_width, step, minTick, maxTick, kind, base, showDaily)
+  local latest, previousY
+  for i = first, last do
+    local entry = values[i]
+    local x = (i - first) * col_width
+    local right = (i - first + 1) * col_width
+    if entry.value ~= nil then latest = entry.value end
+    local value = latest
+    if showDaily then
+      value = changes[i]
+      local y = X_AXIS_H + latest / math.max(1, maxValue) * REFERENCE_H
+      draw_reference_segment(x, right, y, previousY)
+      previousY = y
     end
-    -- Opaque = a day the character actually played (has a today_played record);
-    -- translucent = a no-play day, shown at the carried-forward height. This is
-    -- decoupled from the metric's own value, so e.g. the achievements chart still
-    -- marks played/idle days even though its value only changes on earn days.
-    local played = day_value(y, m, d, 'today_played') ~= nil
-    line:SetColorTexture(0.8, 0.8, 0.8, played and 0.9 or 0.3)
-    if perc_use then
-      line:SetSize(col_width, perc_use)
-      line:SetPoint("BOTTOMLEFT", content, di * col_width, 10)
-      content.cols[di + 1] =
-        date('%Y.%m.%d', t)..": "..(tp and format_value(tp, opts.valType) or "-")
+    if value and value ~= 0 then
+      draw_bar(x + barInset, right - barInset, zero + math.min(0, value) * perUnit,
+        math.abs(value) * perUnit, showDaily or entry.played)
     end
-    t = t + 86400
+    local change = changes[i]
+    local daily = change ~= nil and ("\nDaily change: "..format_change(change, kind, true)) or ""
+    local suffix = entry.value == nil and " (last recorded)" or ""
+    content.cols[i - first + 1] = date("%d %b %Y", entry.ts)..daily.."\n"..valueLabel..": "..format_value(latest, kind)..suffix
   end
   apply_scroll(content_width)
+end
+
+local function draw_chart(title, label, kind, read, draw, button)
+  select_section(title, draw, button)
+  local values, first, last, latest, maximum, records = plot_series(read)
+  if records < 2 then
+    local note = records == 1
+      and "First day recorded\nThe chart appears once there are two days to compare."
+      or "Waiting for the first recorded value."
+    local playedToday = kind == "time" and format_duration(today_data().today_played) or nil
+    show_summary(label, latest and format_value(latest, kind) or "—",
+      playedToday and "Played today", playedToday, note)
+    return
+  end
+  chartTitle.text:SetText(label..": "..format_value(latest, kind))
+  plot_chart(values, first, last, maximum, kind, label)
+end
+
+local function render_stat(title, label, field, kind, draw)
+  current_draw = draw
+  draw_chart(title, label, kind, function(y, m, d)
+    return day_value(y, m, d, field)
+  end, draw)
 end
 
 function draw_time_played()
-  current_draw = draw_time_played
-  draw_chart('time_played', {
-    title = "Chronicle - Time played",
-    valType = "time",
-    requireTimePlayed = true,
-    label = function(v) return math.floor(v / 3600 + 0.5).." hours played" end,
-  })
+  render_stat("Time played", "Total played", "time_played", "time", draw_time_played)
 end
 
 function draw_levels()
-  current_draw = draw_levels
-  draw_chart('level', {
-    title = "Chronicle - Levels",
-    valType = "level",
-    label = function(v) return "Level "..v end,
-  })
+  render_stat("Levels", "Level", "level", "level", draw_levels)
 end
 
 function draw_quests_done()
-  current_draw = draw_quests_done
-  draw_chart('q_done', {
-    title = "Chronicle - Quests",
-    valType = "quests",
-    label = function(v) return v.." quests done" end,
-  })
+  render_stat("Quests", "Quests completed", "q_done", "quests", draw_quests_done)
 end
 
 function draw_gold()
-  current_draw = draw_gold
-  draw_chart('money', {
-    title = "Chronicle - Gold",
-    valType = "gold",
-    label = function(v) return "Maximum gold amount - "..math.floor(v / 10000 + 0.5) end,
-  })
+  render_stat("Gold", "Gold", "money", "gold", draw_gold)
 end
 
 function draw_achievs()
-  current_draw = draw_achievs
-  draw_chart('achievs', {
-    title = "Chronicle - Achievements",
-    valType = "achievs",
-    label = function(v) return v.." achievents" end,
-  })
+  render_stat("Achievements", "Achievement points", "achievs", "achievs", draw_achievs)
 end
 
 function draw_hks()
-  current_draw = draw_hks
-  draw_chart('hk_total', {
-    title = "Chronicle - Honorable kills",
-    valType = "hk_total",
-    label = function(v) return "Total honorable kills - "..v end,
-  })
+  render_stat("Honorable kills", "Honorable kills", "hk_total", "hk_total", draw_hks)
 end
 
-function draw_prof(prof_name_en)
-  current_draw = function() draw_prof(prof_name_en) end
-  frameTitle.text:SetText("Chronicle - Professions")
-  chartTitle.text:SetText(prof_name_en)
-  prepare_content()
-  if not LATEST_TIME_PLAYED then
-    scroller.text:SetText("Data is not ready yet. Please wait couple of seconds and try again")
-    return
-  end
-  -- Same range as every other chart: start of history .. today, never the
-  -- future. The skill starts at 0 and rises once the profession appears in the
-  -- data, carrying its latest value forward across gaps.
-  local cur_skill = 0
-  local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  local data_days = math.floor((time() - start_ts) / 86400) + 1
-  local axis_days = math.max(data_days, MIN_CHART_DAYS)
-  local col_width = chart_col_width(axis_days)
-  local content_width = math.max(axis_days * col_width, GRAPH_WIDTH)
-  content:SetWidth(content_width)
-  content.colWidth = col_width
-  draw_grid_lines(MAX_PROF_SKILL, "prof", start_ts, axis_days, col_width, content_width)
-  local t = start_ts
-  for di = 0, data_days - 1 do
-    local line = chart_texture()
-    line:SetDrawLayer("ARTWORK")
-    local l_year, l_month, l_day = ymd(t)
-    local dday = prof_day_data(prof_name_en, l_year, l_month, l_day)
-    if dday then
-      for a, b in pairs(dday) do
-        if a > cur_skill then
-          cur_skill = a
-        end
+function draw_prof(prof_name, button)
+  current_draw = function() draw_prof(prof_name, button) end
+  local lastRank
+  draw_chart(prof_name, "Skill", "prof", function(y, m, d)
+    local skills = prof_day_data(prof_name, y, m, d)
+    local highest
+    if skills then
+      for rank in pairs(skills) do
+        highest = math.max(highest or 0, rank)
       end
     end
-    -- Opaque = a day the character played (has a today_played record), matching
-    -- the other charts; the skill value itself is carried forward across gaps.
-    local played = day_value(l_year, l_month, l_day, 'today_played') ~= nil
-    line:SetColorTexture(0.8, 0.8, 0.8, played and 0.9 or 0.3)
-    local perc = cur_skill / MAX_PROF_SKILL * 100
-    local line_h = MAX_GRAPH_HEIGHT / 100 * perc
-    line:SetSize(col_width, line_h)
-    line:SetPoint("BOTTOMLEFT", content, di * col_width, 10)
-    content.cols[di + 1] = date('%Y.%m.%d', t)..": "..cur_skill
-    t = t + 86400
-  end
-  apply_scroll(content_width)
+    if highest then lastRank = highest end
+    if highest or day_value(y, m, d, "today_played") ~= nil then return lastRank end
+  end, nil, button)
 end
 
-function get_max_val(name)
-  local max_val = 0
-  local start_ts = CHRONICLE_DB[REALM][PLAYER]['start_ts']
-  local stop_ts = time() + 86400
-  while start_ts <= stop_ts do
-    local y, m, d = ymd(start_ts)
-    local tp = day_value(y, m, d, name)
-    if tp and tp > max_val then
-      max_val = tp
-    end
-    start_ts = start_ts + 86400
-  end
-  if name == 'time_played' then
-    if max_val < 36000 then
-      max_val = 36000
-    end
-  else
-    if max_val < 10 then
-      max_val = 10
-    end
-  end
-  return max_val
-end
+function draw_grid_lines(values, first, days, col_width, content_width, step, minTick, maxTick, kind, base, showDaily)
+  for i = minTick, maxTick do
+    local y = base + (i - minTick) * (PLOT_TOP - base) / (maxTick - minTick)
+    local line = chart_texture()
+    line:SetDrawLayer("BACKGROUND")
+    line:SetColorTexture(0.36, 0.29, 0.21, i == 0 and 0.9 or 0.46)
+    line:SetSize(content_width, 1)
+    line:SetPoint("BOTTOMLEFT", content, 0, y)
 
-function draw_grid_lines(max_val, val_type, start_ts, days, col_width, content_width)
-  -- Horizontal value lines span the whole canvas; their value labels sit at the
-  -- left edge (they scroll out of view -- hover a bar for exact values instead).
-  local v = 0
-  while v <= 10 do
-    local cur_val = max_val / 10 * v
-    if val_type == "time" then
-      cur_val = math.floor(cur_val / 3600 + 0.5)
-      cur_val = cur_val.." hours"
-    elseif val_type == "gold" then
-      cur_val = math.floor(cur_val / 10000 + 0.5)
-      cur_val = cur_val.." gold"
-    else
-      cur_val = math.floor(cur_val + 0.5)
+    local labelIndex = i - minTick + 1
+    local label = yLabels[labelIndex]
+    if not label then
+      label = chartPane:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+      label:SetTextColor(0.74, 0.67, 0.56)
+      yLabels[labelIndex] = label
     end
-    local v_line = chart_texture()
-    v_line:SetDrawLayer("BACKGROUND")
-    v_line:SetColorTexture(0.8, 0.8, 0.8, 0.6)
-    v_line:SetSize(content_width, 1)
-    v_line:SetPoint("BOTTOMLEFT", content, 0, v*50+10)
-    if v > 0 then
-      local lbl = chart_fontstring()
-      lbl:SetFont("Fonts\\ARIALN.ttf", 12, "OUTLINE")
-      lbl:SetPoint("BOTTOMLEFT", content, 3, v*50+5)
-      lbl:SetText(cur_val)
-    end
-    v = v + 1
+    label:ClearAllPoints()
+    label:SetPoint("RIGHT", scroller, "BOTTOMLEFT", -8, y)
+    local value = i * step
+    label:SetText(kind == "time" and value == 0 and "0 h"
+      or (showDaily and format_change(value, kind, false) or format_value(value, kind)))
+    label:Show()
   end
-  -- Vertical date lines every ~100px, labelled with that column's date. They
-  -- scroll with the bars, so the axis stays correct at any scroll position.
-  local grid_days = math.max(1, math.ceil(100 / col_width))
-  local di = grid_days
-  while di < days do
-    local x = di * col_width
-    local h_line = chart_texture()
-    h_line:SetDrawLayer("BACKGROUND")
-    h_line:SetColorTexture(0.8, 0.8, 0.8, 0.6)
-    h_line:SetSize(1, MAX_GRAPH_HEIGHT)
-    h_line:SetPoint("BOTTOMLEFT", content, x, 10)
-    local lbl = chart_fontstring()
-    lbl:SetFont("Fonts\\ARIALN.ttf", 12, "OUTLINE")
-    lbl:SetPoint("BOTTOMLEFT", content, x - 22, 10)
-    lbl:SetText(date('%Y.%m.%d', start_ts + di * 86400))
-    di = di + grid_days
+
+  local date_step = math.max(1, math.ceil(88 / col_width))
+  local previousX
+  for i = 0, days - 1 do
+    local x = (i + 0.5) * col_width
+    local labelX = math.max(34, math.min(content_width - 34, x))
+    if (i % date_step == 0 or i == days - 1)
+        and (not previousX or labelX - previousX >= 70) then
+      previousX = labelX
+      local line = chart_texture()
+      line:SetDrawLayer("BACKGROUND")
+      line:SetColorTexture(0.36, 0.29, 0.21, 0.27)
+      line:SetSize(1, PLOT_TOP - X_AXIS_H)
+      line:SetPoint("BOTTOMLEFT", content, x, X_AXIS_H)
+      local label = chart_fontstring()
+      label:SetFont("Fonts\\ARIALN.ttf", 12)
+      label:SetTextColor(0.74, 0.67, 0.56)
+      label:SetPoint("BOTTOM", content, "BOTTOMLEFT", labelX, 7)
+      label:SetText(date("%d %b", values[first + i].ts))
+    end
   end
 end
 
